@@ -177,6 +177,13 @@ slider139:0<-50,50,0.01>-Voice 7 Pan
 slider140:0<-50,50,0.01>-Voice 8 Pan
 slider141:100<0,4000,1>-Vib Rise (ms)
 slider142:0<0,4000,1>-Vib Fall (ms)
+slider143:0<0,100,0.1>-Voice Wander (%)
+slider144:80<0,500,0.1>-Voice Blend (ms)
+slider145:0<0,1,1{Peak,Voice Loudness}>-Normalize To
+slider146:100<0,100,0.1>-Formant Amount (%)
+slider147:0<-12,12,0.01>-Formant Shift (st)
+slider148:100<0,100,0.1>-Flatten Amount (%)
+slider149:100<0,200,0.1>-Voice Air (%)
 
 @init
 ext_noinit = 1;
@@ -187,7 +194,7 @@ PI = 3.14159265358979323846;
 NV = 64;                         // voices (the C++ kNumVoices is 16; POLY limits the notes, as Serum 2's: up to 32)
 REC_HZ = 120; REC_B = 1000000; REC_MAX = 3000000; REC_L = 7900000;   // the video bake's recording (see @block)
 VST = 128;     V0 = 0;           // voice fields
-VGN = 48; VGS = 16; VG0 = V0 + NV * VST;         // voice grains (PSOLA engine)
+VGN = 48; VGS = 18; VG0 = V0 + NV * VST;         // voice grains (PSOLA engine; 18 since 2026-12-07, G_VCOMP, G_PER)
 EGN = 64; EGS = 20; EG0 = VG0 + NV * VGN * VGS;  // formant engine grains
 ESS = 256; ES0 = EG0 + NV * EGN * EGS;           // formant engine: kA[40] kB[40] synL b[41] synR b[41]
 CORR = ES0 + NV * ESS;           // autocorrelation (lags)
@@ -285,6 +292,14 @@ gv_i = 0; loop(NV * 48, GVS[gv_i] = -1; gv_i += 1); memset(GVU, 0, 16);
 // MONO's key order (2026-12-07): per key the order it was pressed in (0 = never) and its velocity, so letting go of the
 // sounding key goes back to the newest key still down (KDOWN says which are down). In the scratch block's free end too.
 MKO = GVO + 16; MKV = MKO + 128; memset(MKO, 0, 256); mk_ser = 0;
+// Voice WANDER (2026-12-07): per voice 12 values: [0] the mark playing, [1] the mark melting in, [2] how far (0..1),
+// [3] [4] the marks it may walk between, [5] the random draws so far, [6] the note's serial it belongs to, [7] the last
+// spacing, [8] [9] where [0] / [1] are read from (the mark moved to match the last one's waveform), [10] how alike the
+// two are (vw_rho), [11] the random seed
+WV0 = MKV + 128; memset(WV0, 0, NV * 12);
+// the pitch line's columns (2026-12-07, @gfx only): per window pixel column its y (PLY), whether it holds the line (PLT),
+// scratch (PLS); up to 2600 columns. In the scratch block's free end too (ends 64516 into its 65536).
+PLY = WV0 + NV * 12; PLT = PLY + 2600; PLS = PLT + 2600;
 SPV0 = SPSC + 65536; SPVS = 8192; SPT0 = SPV0 + NV * SPVS; SPTS = 2056;
 SPQ0 = SPT0 + NV * SPTS; SPQS = 8192;   // (per voice: the last frame's spectrum, the next frame's phase reference)
 BIG0 = SPQ0 + NV * SPQS;
@@ -330,7 +345,8 @@ G_RPOS = 6; G_WP = 9; G_WI1 = 10; G_WI2 = 13; G_KL0 = 14; G_KL1 = 15;   // (gran
 G_ACT = 0; G_C1 = 1; G_G = 2; G_SHIFT = 3; G_OFFA = 4; G_OFFB = 5; G_FRAC = 6; G_GAIN = 7; G_W2 = 8; G_WA = 9; G_WB = 10;
 G_AGE = 11; G_LEN = 12;
 G_LH = 13; G_RH = 14;   // (Voice since 2026-11-26: G_AGE = output samples to the grain's middle, G_LH / G_RH its window's halves)
-G_FO = 15; G_FRZ = 7;              // (Voice / Loop: output samples until the grain is cut for a beat, -1 none; granular uses 15 as G_KL1)
+G_FO = 15; G_FRZ = 7; G_VCOMP = 16; G_PER = 17;   // (G_VCOMP: a frozen grain's level made up for the blend, see vw_rho; G_PER: a voiced grain's period in the source, for AIR, 0 = none)
+              // (Voice / Loop: output samples until the grain is cut for a beat, -1 none; granular uses 15 as G_KL1)
 // engine grain fields
 E_ACT = 0; E_AGE = 1; E_LEN = 2; E_NT = 3; E_TC = 4; E_CPOS = 8; E_HL = 9; E_HR = 10; E_SHIFT = 11; E_TW = 12;
 E_GAIN = 16; E_W2 = 17; E_KOK = 18;   // (E_KOK: the taps' sinc kernels are made, EK0)
@@ -524,6 +540,27 @@ function mk_index(pos) local(lo, hi, md, i, nm) (
     i + (pos - mkf(i)) / max(0.5, mkf(i + 1) - mkf(i));
   );
 );
+// ---- K-weighting (ITU-R BS.1770: the high shelf, then the high-pass), for Normalize To Voice Loudness. kw_step runs
+// once a sample of a channel while the file is copied (load stage 12): it adds the weighted square to the voiced sum
+// when the sample lies between a voiced mark and the next, and always to the whole file's
+function kw_coefs(sr) local(K, Vh, Vb, a0, Q) (
+  K = tan(PI * 1681.974450955533 / sr); Q = 0.7071752369554196; Vh = 10 ^ (3.999843853973347 / 20); Vb = Vh ^ 0.4996667741545416;
+  a0 = 1 + K / Q + K * K;
+  kw_pb0 = (Vh + Vb * K / Q + K * K) / a0; kw_pb1 = 2 * (K * K - Vh) / a0; kw_pb2 = (Vh - Vb * K / Q + K * K) / a0;
+  kw_pa1 = 2 * (K * K - 1) / a0; kw_pa2 = (1 - K / Q + K * K) / a0;
+  K = tan(PI * 38.13547087602444 / sr); Q = 0.5003270373238773; a0 = 1 + K / Q + K * K;
+  kw_ra1 = 2 * (K * K - 1) / a0; kw_ra2 = (1 - K / Q + K * K) / a0;
+);
+function kw_step(x, i) local(y, z, nm) (
+  y = kw_pb0 * x + kw_pb1 * kw_x1 + kw_pb2 * kw_x2 - kw_pa1 * kw_y1 - kw_pa2 * kw_y2;
+  kw_x2 = kw_x1; kw_x1 = x; kw_y2 = kw_y1; kw_y1 = y;
+  z = y - 2 * kw_z1 + kw_z2 - kw_ra1 * kw_w1 - kw_ra2 * kw_w2;   // (the high-pass: b = 1, -2, 1 on the shelf's output)
+  kw_z2 = kw_z1; kw_z1 = y; kw_w2 = kw_w1; kw_w1 = z;
+  z *= z; bd_ams += z; bd_an += 1;
+  nm = mkn();
+  while (kw_j + 1 < nm && mkf(kw_j + 1) <= i) ( kw_j += 1; );
+  nm > 1 && kw_j + 1 < nm && mkv(kw_j) && mkv(kw_j + 1) && mkf(kw_j) <= i ? ( bd_vms += z; bd_vn += 1; );
+);
 function mk_per(i) local(a, b, nm) (
   nm = mkn();
   nm < 2 ? pa_defPf : (
@@ -622,8 +659,8 @@ function levinson(r, P, kout) local(err, i, acc, j, k, stop) (
 // ---- tables in GUI0 ----
 // (2026-12-04, GUI v2: 160 parameters, 96 knobs, 24 switches; GUI0 grew from 8192 to 10240)
 G_PR = GUI0;            // parameter ranges: 160 x 8 (min, max, interval, skew, default, kind 0 float 1 bool 2 int, slider number, text kind)
-G_KN = G_PR + 160 * 8;  // knobs: 96 x 16 (x, y, r, param, bipolar, off rule, dragPx, shiftStep, label, full, tip, ops, help, normDisp, w, page)
-G_SW = G_KN + 96 * 16;  // switches: 40 x 12 (xr, y, param, label, full, tip, ops, thumb x, thumb v, label w, page)
+G_KN = G_PR + 160 * 8;  // knobs: 128 x 16 (2026-12-07: 96 -> 128 for the VOICE view) (x, y, r, param, bipolar, off rule, dragPx, shiftStep, label, full, tip, ops, help, normDisp, w, page)
+G_SW = G_KN + 128 * 16;  // switches: 40 x 12 (xr, y, param, label, full, tip, ops, thumb x, thumb v, label w, page)
 G_PK = G_SW + 40 * 12;  // waveform peaks: 184 x 2 (lo, hi), written by the audio side when a sample is published
 GQ = G_PK + 400;        // queue GUI -> audio: 1024 x 4 (kind, a, b, c); kind 1 note on, 2 note off, 3 preview on, 4 preview off
 KDOWN = GQ + 4096;       // 128 keys: down (from MIDI and the on-screen keyboard), written by the audio side
@@ -713,6 +750,9 @@ function g_grain_toggle() local(e) ( e = floor(slider125 + 0.5);
 // a switch's state: the GRAIN switch (parameter 28, no longer used by the sound) is Engine = Grain
 function g_swon(prm) ( prm == 28 ? floor(slider125 + 0.5) == 4 : g_get(prm) > 0.5; );
 
+// a knob's hit id: 100 + k below 100, 1900 + k from 100 (2000 ..; 200 + k are the switches); g_kof: the knob of a hit id, -1 none
+function g_kid(k) ( k < 100 ? 100 + k : 1900 + k; );
+function g_kof(h) ( h >= 100 && h < 200 ? h - 100 : h >= 2000 && h < 2028 ? h - 1900 : -1; );
 // knobs: key order of Layout.h
 function g_knob(k, x, y, r, prm, bip, off, lbl, full, tip, ops) local(b) (
   b = G_KN + k * 16;
@@ -914,16 +954,40 @@ g_prm(145, 1035, 19, 0, 32, 1, 0, 0, 2);
 // the options' lower half (mock6, 2026-12-05): POLY, STEAL, SAME NOTE, ANTI-ALIAS (Serum 2 User Guide p.216-217)
 g_prm(146, 108, 7, 1, 32, 1, 0, 8, 2);   g_prm(147, 109, 7, 0, 4, 1, 0, 0, 2);   g_prm(148, 110, 7, 0, 2, 1, 0, 0, 2);   g_prm(149, 124, 7, 0, 1, 1, 0, 1, 1);
 // (the slot's TABLE: number buttons on the TABLE view, 2026-12-04 the user; param 145 stays for the host)
+// the Voice engine's amounts (2026-12-07, sliders 143 .. 149): WANDER, BLEND, NORMALIZE TO, FORMANT AMOUNT, FORMANT SHIFT,
+// FLATTEN AMOUNT, AIR
+g_prm(150, 143, 2, 0, 100, 0.1, 0, 0, 0);     g_prm(151, 144, 1, 0, 500, 0.1, 80, 80, 0);   g_prm(152, 145, 0, 0, 1, 1, 0, 0, 1);
+g_prm(153, 146, 2, 0, 100, 0.1, 0, 100, 0);   g_prm(154, 147, 4, -12, 12, 0.01, 0, 0, 0);   g_prm(155, 148, 2, 0, 100, 0.1, 0, 100, 0);
+g_prm(156, 149, 2, 0, 200, 0.1, 0, 100, 0);
+// ---- the VOICE view (view 7, page 17; 2026-12-07, docs/gui_v2/PLAN.md, mock10_A_open): left PITCH as a peak (FLATTEN low,
+// FORMANT high, SHIFT low, the ENV views' columns), right HOLD falling in pairs (SCAN high, WANDER low, BLEND high, FADE low:
+// the user's red lines, 2026-12-07) and TONE after a line (AIR high, DENOISE low, the right columns). FLATTEN and FORMANT
+// go on and off by the lamps before their names (g_lm_geo: the knobs have no label of their own)
+G_VVX = 799;   // (HOLD's first column)
+g_knob(94, 52, 190, 18, 155, 0, 15, "", "FLATTEN AMOUNT", "How far FLATTEN evens out the pitch (100 % = to one pitch)", "The lamp before the name turns FLATTEN on and off");
+g_knob(95, 109, 121, 18, 153, 0, 16, "", "FORMANT AMOUNT", "How much of the vowel colour FORMANT keeps when the pitch changes", "The lamp before the name turns FORMANT on and off");
+g_knob(96, 166, 190, 18, 154, 1, 0, "SHIFT", "FORMANT SHIFT", "Moves the vowel colour up or down in semitones (the pitch stays)", "");
+g_knob(97, G_VVX, 121, 18, 106, 0, 0, "SCAN", "VOICE SCAN", "How fast the voice moves through the sample (100 % = as recorded, 0 % = frozen)", "");
+g_knob(98, G_VVX + 57, 190, 18, 150, 0, 17, "WANDER", "VOICE WANDER", "At SCAN 0 %: how far the held voice wanders to other periods of the sample (0 % = one period over and over)", "");
+g_knob(99, G_VVX + 114, 121, 18, 151, 0, 18, "BLEND", "VOICE BLEND", "Time WANDER takes to move from one period to the next", "");
+g_knob(100, G_VVX + 171, 190, 15, 107, 0, 0, "FADE", "VOICE FADE", "Crossfade between the voice's frames", "");
+g_knob(101, 1042, 121, 18, 156, 0, 0, "AIR", "VOICE AIR", "The breath between the harmonics (100 % = as recorded, 0 % = none, 200 % = twice)", "");
+g_knob(102, 1103, 190, 15, 14, 0, 2, "DENOISE", "DENOISE", "Reduces noise added by FLATTEN and FORMANT", "");
+g_k = 94; loop(9, G_KN[g_k * 16 + 15] = 17; g_k += 1);
+G_NKN = 103;
 
 // a control that does nothing at the moment (rule: 1 loop off, 2 neither flatten nor formant, 3 arp off, 4 grain off,
 // 5 note depth 0, 6 velocity 0)
 function g_needs(rule) ( rule == 1 ? "Needs SUSTAIN LOOP on (LOOP in RANGE)" : rule == 2 ? "Needs FLATTEN or FORMANT on" : rule == 3 ? "Needs ARP on (click the ARP tag)"
   : rule == 4 ? "Needs the GRAIN engine (click the GRAIN tag)" : rule == 5 ? "Needs NOTE DEPTH other than 0" : rule == 6 ? "Needs VEL above 0"
   : rule == 7 || rule == 8 ? "Needs a DEST (the menu beside the tag)" : rule == 9 ? "Needs FILTER on (click the FILTER tag)" : rule == 10 ? "Needs UNISON VOICES above 1"
-  : rule == 11 ? "Needs the GRAIN engine and LOOP GRAINS on" : rule == 12 ? "Needs ARP and VELOCITY on" : rule == 13 ? "Needs ARP on and WRAP = Phantom" : rule == 14 ? "WRAP Phantom moves by octaves (12)" : ""; );
+  : rule == 11 ? "Needs the GRAIN engine and LOOP GRAINS on" : rule == 12 ? "Needs ARP and VELOCITY on" : rule == 13 ? "Needs ARP on and WRAP = Phantom" : rule == 14 ? "WRAP Phantom moves by octaves (12)"
+  : rule == 15 ? "Needs FLATTEN on (the lamp before its name)" : rule == 16 ? "Needs FORMANT on (the lamp before its name)"
+  : rule == 17 ? "Needs SCAN at 0 %" : rule == 18 ? "Needs SCAN at 0 % and WANDER above 0" : ""; );
 function g_needs_n(rule) ( rule == 1 ? "NEEDS SUSTAIN LOOP" : rule == 2 ? "NEEDS FLATTEN / FORMANT" : rule == 3 ? "NEEDS ARP ON"
   : rule == 4 ? "NEEDS THE GRAIN ENGINE" : rule == 5 ? "NEEDS NOTE DEPTH" : rule == 6 ? "NEEDS VEL ABOVE 0"
-  : rule == 7 || rule == 8 ? "NEEDS A DEST" : rule == 9 ? "NEEDS FILTER ON" : rule == 10 ? "NEEDS 2+ UNISON VOICES" : rule == 11 ? "NEEDS LOOP GRAINS" : rule == 12 ? "NEEDS ARP VELOCITY" : rule == 13 ? "NEEDS WRAP PHANTOM" : rule == 14 ? "PHANTOM: OCTAVES" : "UNAVAILABLE"; );
+  : rule == 7 || rule == 8 ? "NEEDS A DEST" : rule == 9 ? "NEEDS FILTER ON" : rule == 10 ? "NEEDS 2+ UNISON VOICES" : rule == 11 ? "NEEDS LOOP GRAINS" : rule == 12 ? "NEEDS ARP VELOCITY" : rule == 13 ? "NEEDS WRAP PHANTOM" : rule == 14 ? "PHANTOM: OCTAVES"
+  : rule == 15 ? "NEEDS FLATTEN ON" : rule == 16 ? "NEEDS FORMANT ON" : rule == 17 ? "NEEDS SCAN 0 %" : rule == 18 ? "NEEDS WANDER" : "UNAVAILABLE"; );
 // shown on this page: in Spectral its TONE / STRETCH / ODD-EVEN take the place of FLATTEN, FORMANT and DENOISE
 // (Voice and Grain: SPEED, FLATTEN, FORMANT, DENOISE; Spectral: its three; Tape and Loop: none of them, they do nothing there)
 function g_vctl() local(e) ( e = floor(slider125 + 0.5); e == 1; );   // (2026-12-03: not Grain, where they do nothing)
@@ -931,7 +995,7 @@ function g_vctl() local(e) ( e = floor(slider125 + 0.5); e == 1; );   // (2026-1
 function g_kshown(k) local(pg, p) (
   pg = G_KN[k * 16 + 15]; p = G_KN[k * 16 + 3];
   (pg == g_page || pg < 0 || (pg >= 10 && g_ov == pg - 10 && (pg >= 18 ? g_page : !g_page)))
-  && (k >= 24 && k <= 26 ? floor(slider125 + 0.5) == 3 : k == 3 || p == 106 || p == 107 ? g_vctl()
+  && (k >= 24 && k <= 26 ? floor(slider125 + 0.5) == 3 : k == 3 || p == 14 || p == 106 || p == 107 ? g_vctl()
       : p == 113 ? g_get(112) < 0.5 : p == 114 ? g_get(112) >= 0.5 : p == 72 ? slider73 < 0.5 : p == 73 ? slider73 >= 0.5 : p == 82 ? slider83 < 0.5 : p == 83 ? slider83 >= 0.5 : 1);
 );
 function g_sshown(k) local(pg) (
@@ -941,7 +1005,8 @@ function g_sshown(k) local(pg) (
 function g_off(rule) ( rule == 1 ? slider8 < 0.5 : rule == 2 ? ((slider14 < 0.5 && slider12 < 0.5) || floor(slider125 + 0.5) == 0) : rule == 3 ? slider27 < 0.5
                        : rule == 4 ? floor(slider125 + 0.5) != 4 : rule == 5 ? slider26 == 0 : rule == 6 ? slider7 <= 0
                        : rule == 7 ? slider71 < 0.5 : rule == 8 ? slider81 < 0.5 : rule == 9 ? slider59 < 0.5 : rule == 10 ? slider99 < 1.5 : rule == 11 ? floor(slider125 + 0.5) != 4 || slider53 < 0.5 : rule == 12 ? slider27 < 0.5 || ARPS[g_aslot() * 48 + A_VEL] < 0.5
-  : rule == 13 ? slider27 < 0.5 || ARPS[g_aslot() * 48 + A_PWRAP] != 1 : rule == 14 ? slider27 < 0.5 || ARPS[g_aslot() * 48 + A_PWRAP] == 1 : 0; );
+  : rule == 13 ? slider27 < 0.5 || ARPS[g_aslot() * 48 + A_PWRAP] != 1 : rule == 14 ? slider27 < 0.5 || ARPS[g_aslot() * 48 + A_PWRAP] == 1
+  : rule == 15 ? slider14 < 0.5 : rule == 16 ? slider12 < 0.5 : rule == 17 ? slider131 > 0 : rule == 18 ? slider131 > 0 || slider143 <= 0 : 0; );
 
 // a note division of the granular engine (gr_divbeats: 21 values, longest first) as text
 // the granular note values (gr_div15): 32 bars .. 1/256, then Serum's "fast"
@@ -1696,14 +1761,17 @@ function load_step(tend) local(n, got, fr, i, c, s, k, f, e, num, e1, best, pick
     bd_C0 = bd_set ? SB_C0 : SA_C0; bd_C1 = bd_set ? SB_C1 : SA_C1;
     bd_R0 = bd_set ? SB_R0 : SA_R0; bd_R1 = bd_set ? SB_R1 : SA_R1;
     bd_peak = 0; bd_c = 0; ld_i = 0;
+    bd_vms = bd_vn = bd_ams = bd_an = 0; kw_coefs(src_sr);
     ld_stage = 12;
   ) :
   ld_stage == 12 ? (
     s = bd_c == 0 ? RAW0 : RAW1; t = bd_c == 0 ? bd_C0 : bd_C1;
     i = ld_i; k = min(n, ld_i + 4096);
+    i == 0 ? ( kw_x1 = kw_x2 = kw_y1 = kw_y2 = kw_z1 = kw_z2 = kw_w1 = kw_w2 = 0; kw_j = 0; );
     while (i < k) (
       v = s[i];
       t[i] = v; bd_peak = max(bd_peak, abs(v));
+      kw_step(v, i);
       i += 1;
     );
     ld_i = k;
@@ -1712,6 +1780,10 @@ function load_step(tend) local(n, got, fr, i, c, s, k, f, e, num, e1, best, pick
       bd_c < src_ch ? 0 : (
         src_ch == 1 ? bd_C1 = bd_C0;
         bd_peak = max(bd_peak, f32(0.000001));
+        // (Normalize To Voice Loudness: the K-weighted power of both outputs (a mono file plays on both), voiced only;
+        // a file with too little voice (under 0.1 s) uses the whole file's)
+        // (the sums run over every channel's samples: 2 x the mean is the two outputs' sum for stereo and dual mono alike)
+        bd_lms = bd_vn >= 0.1 * src_sr * src_ch ? 2 * bd_vms / bd_vn : bd_an > 0 ? 2 * bd_ams / bd_an : 0;
         bd_c = 0;
         lpc_valid ? ( pp_begin(); ld_stage = 11; ) : ld_stage = 20;
       );
@@ -1730,7 +1802,7 @@ function load_step(tend) local(n, got, fr, i, c, s, k, f, e, num, e1, best, pick
   // ---- 20. publish ----
   ld_stage == 20 ? (
     cur_set = bd_set;
-    D_C0 = bd_C0; D_C1 = bd_C1; D_R0 = bd_R0; D_R1 = bd_R1; D_PEAK = bd_peak;
+    D_C0 = bd_C0; D_C1 = bd_C1; D_R0 = bd_R0; D_R1 = bd_R1; D_PEAK = bd_peak; D_LMS = bd_lms;
     D_LPC = lpc_valid && nmk > 0;
     smp_ok = 1;
     ld_stage = 0;
@@ -2545,11 +2617,14 @@ function read_params() (
   p_semis = f32(slider2 + f32(slider3 * f32(0.01)));
   p_root = floor(slider4);
   p_vel = slider7;
-  p_norm = slider5 > 0.5;
+  p_norm = slider5 > 0.5; p_normLoud = slider145 > 0.5;
   p_start = slider6;
   p_loopOn = slider8 > 0.5;
   p_ls = slider9; p_le = slider10; p_xf = slider11;
+  p_fmtAmt = clamp(slider146 / 100, 0, 1);   // (not p_fAmt: EEL2 names ignore case, and p_famt is the filter's amount)
+  p_fShift = clamp(slider147, -12, 12); p_flA = clamp(slider148 / 100, 0, 1); p_air = clamp(slider149 / 100, 0, 2);
   p_formant = slider12 > 0.5; p_speed = slider13 > 0.5; p_flatten = slider14 > 0.5; p_denoise = slider15; p_vscan = clamp(slider131 / 100, 0, 1); p_vfade = clamp(slider132 / 100, 0.01, 1);
+  p_wander = clamp(slider143 / 100, 0, 1); p_vblend = max(0, slider144) * 0.001 * srate;
   p_att = slider16; p_dec = slider17; p_sus = slider18; p_rel = slider19;
   p_flt = slider59 > 0.5; p_ftype = clamp(floor(slider60 + 0.5), 0, 7); p_fcut = slider61; p_fres = clamp(slider62, 0, 1);
   p_fmorph = clamp(slider63, 0, 1); p_fkt = slider64 * 0.01; p_famt = slider70;
@@ -2574,6 +2649,10 @@ function read_params() (
   p_grain = p_engine == 4;
   p_engine == 0 ? ( p_formant = 0; p_speed = 0; p_flatten = 0; );   // (Tape: SPEED, FORMANT and FLATTEN do nothing)
   p_engine == 2 || p_engine == 3 ? ( p_formant = 0; p_speed = 1; p_flatten = 0; );   // (Loop, Spectral: always the sample's own time; no formant, no flatten)
+  // (2026-12-07, the amounts: FORMANT HOLD keeps the formants by p_fmtAmt (100 %: as the switch alone), FORMANT SHIFT moves
+  // them by semitones (Voice and Grain's PSOLA grains: the read step), FLATTEN pulls each period towards the reference by
+  // p_flA, AIR scales what is not periodic in voiced grains (100 %: as is; 0 % the comb of three periods alone))
+  p_fEff = p_formant ? p_fmtAmt : 0; p_fMul = p_fShift != 0 && p_engine != 0 && p_engine != 2 && p_engine != 3 ? 2 ^ (p_fShift / 12) : 1;
   // Spectral's TONE (+: the breath down, -: the tone down), STRETCH (the harmonics' exponent - 1), ODD/EVEN (+: the even
   // harmonics down, -: the odd ones)
   p_sxtone = clamp(slider126 / 100, -1, 1); p_sxstr = clamp(slider127 / 100, -0.1, 0.1); p_sxoe = clamp(slider128 / 100, -1, 1);
@@ -2750,6 +2829,94 @@ function voice_start(vi, note, vel, glideFrom) local(v, N, sn, g, semis0) (
   flt_w > 0 ? flt_reset(vi);
 );
 
+// the PSOLA grain's read step for the note step r k: r^(1 - p_fEff) k (FORMANT HOLD off: r k; on at 100 %: k), times
+// FORMANT SHIFT's ratio; vp_tb: the output period from the period P (FLATTEN by its amount; 100 %: the reference)
+function vp_g(r, k) local(g) ( g = (p_fEff >= 1 ? 1 : p_fEff <= 0 ? r : r ^ (1 - p_fEff)) * k; p_fMul != 1 ? g *= p_fMul; g; );
+function vp_tb(P) ( p_flA >= 1 ? refPeriod : P + p_flA * (refPeriod - P); );
+// a frozen grain's step read at its own period P over the spacing T (FORMANT HOLD off: P / T, so the waveform repeats
+// at the spacing; on at 100 %: none)
+function vp_fz(g, P, T) ( p_fEff < 1 && T != P ? g * (p_fEff <= 0 ? P / T : (P / T) ^ (1 - p_fEff)) : g; );
+
+// ---- WANDER: with SCAN at 0 % the voice stays on one place; WANDER walks it from period to period, a random step each
+// time between the marks of the region (the loop when it plays, else the voiced run around the place), the step up to
+// WANDER x the region (100 %: anywhere in it). BLEND 0 changes the period every period; above 0 the next mark fades in
+// over that long, two grains at a time (vw_x the newer one's share), the spacing gliding from the one's period to the
+// other's (without FLATTEN; with it both are read at the reference period). The draws are seeded, while the project
+// plays, from where the note starts (to 1/960 beat, the block's start plus the sample in it: the same whatever the
+// block size), its key and its unison voice, so a render repeats (the serial counts on from render
+// to render); stopped, from the serial. Each unison voice walks its own way (layers)
+function vw_rand(w) local(t) ( w[5] += 1; t = sin(w[11] * 7.3157 + w[5] * 1.6180339 + 0.3) * 43758.5453; t - floor(t); );
+function vw_walk(w, m) local(lo, hi, span, s, n, tries) (
+  lo = w[3]; hi = w[4]; span = hi - lo;
+  span < 1 ? m : (
+    tries = 0; n = -1;
+    while (tries < 4 && (n < 0 || !mkv(n))) (
+      s = max(1, p_wander * span);
+      n = floor(m + (2 * vw_rand(w) - 1) * s + 0.5);
+      while (n < lo || n > hi) ( n < lo ? n = 2 * lo - n; n > hi ? n = 2 * hi - n; );
+      tries += 1;
+    );
+    mkv(n) ? n : m;
+  );
+);
+// where to read mark m so its period matches the one read at ref: the mark's own place moved by the lag (within a third
+// of the period) whose period best matches ref's (normalised correlation on the left channel, every few lags, then
+// around the best). The marks sit near but not on the same point of each period; without this a new period a period
+// jumped by up to a few percent (BLEND 0 measured 70 to 90 cents period to period)
+function vw_score(a, b, M) local(xy, yy) (   // (lw_score's, defined before it is used here)
+  xy = mem_multiply_sum(D_C0 + a, D_C0 + b, M); yy = mem_multiply_sum(D_C0 + b, D_C0 + b, M);
+  xy / sqrt(max(yy, 0.000000000000000000000001));
+);
+function vw_align(ref, m) local(c, P, M, tol, a0, b0, st, lag, sc, br, bi, d, N) (
+  N = src_n; c = mkv(m) ? mkf(m) : mk_pos(m); P = mk_per(m);
+  M = floor(clamp(P, 16, 2048)); tol = floor(P / 3);
+  a0 = floor(ref - 0.5 * M); b0 = floor(c - 0.5 * M);
+  a0 >= 0 && a0 + M < N && b0 - tol >= 0 && b0 + tol + M + 2 < N && ref != c ? (
+    st = max(1, floor(tol / 24)); br = -2; bi = 0;
+    lag = -tol; while (lag <= tol) ( sc = vw_score(a0, b0 + lag, M); sc > br ? ( br = sc; bi = lag; ); lag += st; );
+    st > 1 ? (
+      lag = max(-tol, bi - st + 1); d = min(tol, bi + st - 1);
+      while (lag <= d) ( sc = vw_score(a0, b0 + lag, M); sc > br ? ( br = sc; bi = lag; ); lag += 1; );
+    );
+    c + bi + (ref - a0 - 0.5 * M) - (c - b0 - 0.5 * M);
+  ) : c;
+);
+// how alike the periods read at a and b are: the normalised correlation (-1..1) over one period P (left channel). Two
+// grains blended with the shares 1 - x and x sum to (1-x)^2 + x^2 + 2 rho x (1-x) of the power: 1 when alike, half in
+// the middle when unrelated (-3 dB), less when they cancel. Measured on a held note (blend 200 ms): the level dipped
+// 1.2 dB in the middle of each blend on average, 6 dB where the periods differed most; vw_step makes it up (vw_comp)
+function vw_rho(a, b, P) local(M, xx, yy, xy, N) (
+  N = src_n; M = floor(clamp(P, 16, 2048)); a = floor(a - 0.5 * M); b = floor(b - 0.5 * M);
+  a >= 0 && b >= 0 && a + M < N && b + M < N ? (
+    xy = mem_multiply_sum(D_C0 + a, D_C0 + b, M);
+    xx = mem_multiply_sum(D_C0 + a, D_C0 + a, M); yy = mem_multiply_sum(D_C0 + b, D_C0 + b, M);
+    clamp(xy / sqrt(max(xx * yy, 0.000000000000000000000001)), -1, 1);
+  ) : 1;
+);
+// the mark to play now (and vw_b / vw_x for the one melting in, vw_ca / vw_cb where each is read); u the place the voice is frozen on
+function vw_step(vi, u, lpA) local(w, v, nm, i0, a, b) (
+  w = WV0 + vi * 12; v = vbase(vi); nm = mkn();
+  w[6] != v[F_SERIAL] ? (
+    w[6] = v[F_SERIAL]; w[5] = 0; w[2] = 0; w[7] = 0;
+    w[11] = (play_state & 1) ? (floor((arp_b0 + s_i * arp_bps) * 960 + 0.5) % 100003) * 0.731 + v[F_NOTE] * 0.137 + v[F_UIDX] * 0.0613 : v[F_SERIAL];
+    i0 = clamp(floor(u + 0.5), 0, nm - 1);
+    lpA ? ( a = clamp(ceil(mk_index(lp_s)), 0, nm - 1); b = clamp(floor(mk_index(lp_e)) - 1, a, nm - 1); ) : (
+      a = i0; while (a > 0 && a > i0 - 4000 && mkv(a - 1)) ( a -= 1; );
+      b = i0; while (b < nm - 1 && b < i0 + 4000 && mkv(b + 1)) ( b += 1; );
+    );
+    w[3] = a; w[4] = b; w[0] = i0; w[8] = mkv(i0) ? mkf(i0) : mk_pos(i0); w[1] = vw_walk(w, i0); w[9] = vw_align(w[8], w[1]); w[10] = vw_rho(w[8], w[9], mk_per(w[1]));
+  ) : p_vblend <= 0 ? (
+    a = vw_walk(w, w[0]); w[8] = vw_align(w[8], a); w[0] = a; w[2] = 0;
+  ) : (
+    w[2] += w[7] / p_vblend;
+    while (w[2] >= 1) ( w[2] -= 1; w[0] = w[1]; w[8] = w[9]; w[1] = vw_walk(w, w[0]); w[9] = vw_align(w[8], w[1]); w[10] = vw_rho(w[8], w[9], mk_per(w[1])); );
+  );
+  vw_b = w[1]; vw_x = p_vblend > 0 ? w[2] : 0; vw_ca = w[8]; vw_cb = w[9];
+  vw_T = mk_per(w[0]); vw_T += vw_x * (mk_per(w[1]) - vw_T);   // (the spacing, glided between the two marks' periods)
+  vw_comp = 1 / sqrt(max(0.25, sqr(1 - vw_x) + sqr(vw_x) + 2 * w[10] * vw_x * (1 - vw_x)));   // (vw_rho; at most +6 dB)
+  w[0];
+);
+
 // a Voice grain (PSOLA). The grains' middles follow the pitch marks by index (Moulines & Charpentier's scheme): the next
 // middle is du marks on (du = the read step x the output period / the period), its time the source between them over the
 // read step. So at the sample's own pitch every grain lands on its own mark, to the fraction of a sample (adding up
@@ -2780,13 +2947,17 @@ function voice_spawn(vi, r, k, lpA) local(v, adv, u, i, vo, Pi, c, rEff, g, Tbas
   u = v[F_NU];
   adv *= p_vscan;   // (Voice Scan: the read position's speed; 0 = frozen on one mark)
   nm = mkn();
+  vw_on = adv <= 0.000001 && p_wander > 0 && nm > 1;
+  vw_on ? u = vw_step(vi, u, lpA);
   i = nm > 0 ? clamp(floor(u + 0.5), 0, nm - 1) : -1;
   vo = i >= 0 && mkv(i);
   Pi = mk_per(i);
   c = vo ? mkf(i) : mk_pos(u);
+  vw_on ? c = vw_ca;
   rEff = vo ? r : 1;
-  g = (p_formant ? 1 : r) * k;
-  Tbase = (p_flatten && vo) ? refPeriod : Pi;
+  g = vp_g(r, k);
+  Tbase = vw_on ? vw_T : Pi;
+  p_flatten && vo ? Tbase = vp_tb(Tbase);
   Tout = clamp(Tbase / (k * rEff), 4, 16000);
   du = adv * Tout / Pi;
   un = u + du;
@@ -2795,7 +2966,7 @@ function voice_spawn(vi, r, k, lpA) local(v, adv, u, i, vo, Pi, c, rEff, g, Tbas
     // FLATTEN the grain is read at its own period over the reference, so its waveform repeats exactly at the spacing,
     // as a wavetable frame: else the two periods part and blur the harmonics)
     un = u; dt = Tout;
-    !p_formant && Tbase != Pi ? g *= Pi / Tbase;
+    g = vp_fz(g, Pi, Tbase);
     // (unison: each voice reads the frame from its own random phase, new each note, as Serum's oscillators; else the
     // voices start on the same sample of the same period and add up to one voice, the detune too small to part them
     // in a note. Fixed phases cancelled the fundamental in mono on every note)
@@ -2824,7 +2995,8 @@ function voice_spawn(vi, r, k, lpA) local(v, adv, u, i, vo, Pi, c, rEff, g, Tbas
     gs[G_AGE] = v[F_NCT]; gs[G_LH] = Lh; gs[G_RH] = Rh;
     gs[G_W2] = 0; gs[G_SHIFT] = 0; gs[G_FO] = -1;
     gs[G_FRZ] = adv <= 0.000001 ? max(1, p_vfade * dt) : 0;   // (frozen: one period, crossfaded over this many output samples)
-    gs[G_WA] = gs[G_WB] = 0; gs[G_OFFA] = gs[G_OFFB] = 0;
+    gs[G_FRAC] = vw_on ? 1 - vw_x : 1; gs[G_VCOMP] = vw_on ? vw_comp : 1;   // (frozen grains' share; WANDER's BLEND splits it between two marks)
+    gs[G_WA] = gs[G_WB] = 0; gs[G_OFFA] = gs[G_OFFB] = 0; gs[G_PER] = vo ? Pi : 0;
     (p_formant || p_flatten) && p_denoise > 0 && vo ? (
       wn = f32(clamp(p_denoise, 0, 1) * f32(1 / 3));
       i > 0 && mkv(i - 1) ? ( off = mkf(i - 1) - c; off < -0.5 * Pi && off > -1.6 * Pi ? ( gs[G_OFFA] = off; gs[G_WA] = wn; ); );
@@ -2837,6 +3009,23 @@ function voice_spawn(vi, r, k, lpA) local(v, adv, u, i, vo, Pi, c, rEff, g, Tbas
       gs[G_SHIFT] = lp_len;
     );
   );
+  // (WANDER melting: the newer mark's grain, the same window and spacing, its own period's step)
+  vw_on && vw_x > 0.0005 ? (
+    slot = -1; gi = 0;
+    while (slot < 0 && gi < VGN) ( VG0[(vi * VGN + gi) * VGS + G_ACT] == 0 ? slot = gi; gi += 1; );
+    slot >= 0 ? (
+      i = clamp(vw_b, 0, nm - 1); vo = mkv(i); Pn = mk_per(i);
+      c = vw_cb;   // (the same spacing as the first grain's, Tbase; read at its own period over it, as that one)
+      g = vp_fz(vp_g(r, k), Pn, Tbase);
+      v[F_UON] && vo ? ( d = sin(v[F_SERIAL] * 9.8137 + 41.29) * 43758.5453; c += Pn * (d - floor(d)); );
+      gs = VG0 + (vi * VGN + slot) * VGS;
+      gs[G_ACT] = 1; gs[G_C1] = c; gs[G_G] = g; v[F_PHI] = max(v[F_PHI], slot + 1);
+      gs[G_AGE] = v[F_NCT]; gs[G_LH] = Lh; gs[G_RH] = Rh;
+      gs[G_W2] = 0; gs[G_SHIFT] = 0; gs[G_FO] = -1; gs[G_FRZ] = max(1, p_vfade * dt); gs[G_FRAC] = vw_x; gs[G_VCOMP] = vw_comp;
+      gs[G_WA] = gs[G_WB] = 0; gs[G_OFFA] = gs[G_OFFB] = 0; gs[G_PER] = vo ? Pn : 0;
+    );
+  );
+  vw_on ? WV0[vi * 12 + 7] = dt;
   v[F_NU] = un; v[F_NCT] += dt; v[F_NLH] = Hb;
 );
 
@@ -2905,7 +3094,7 @@ function loop_spawn(vi, r, k, lpA) local(v, sst, Hs, Ac, c, cn, M, tol, a0, b0, 
     gs = VG0 + (vi * VGN + slot) * VGS;
     gs[G_ACT] = 1; gs[G_C1] = c; gs[G_G] = sst; v[F_PHI] = max(v[F_PHI], slot + 1);
     gs[G_AGE] = ag; gs[G_LH] = T >= 0 ? 0.5 : Hs; gs[G_RH] = Hs;
-    gs[G_W2] = 0; gs[G_SHIFT] = 0; gs[G_WA] = gs[G_WB] = 0; gs[G_OFFA] = gs[G_OFFB] = 0; gs[G_FO] = -1; gs[G_FRZ] = 0;
+    gs[G_W2] = 0; gs[G_SHIFT] = 0; gs[G_WA] = gs[G_WB] = 0; gs[G_OFFA] = gs[G_OFFB] = 0; gs[G_FO] = -1; gs[G_FRZ] = 0; gs[G_PER] = 0;
     lpA && c + Hs * sst >= lp_e - lp_xf ? (
       // (a grain reaching into the loop's crossfade: as Voice's, the crossfade by its middle)
       gs[G_W2] = f32(crossW2((c - (lp_e - lp_xf)) / lp_xf));
@@ -3261,7 +3450,7 @@ function eng_spawn(vi, r, lpA) local(v, N, adv, ac, slot, gi, gs, i0, i1, inear,
     hl = max(hl, 8); hr = max(hr, 8);
     Tin = 0.5 * (hl + hr);
     rEff = vo ? r : 1;
-    Tbase = (p_flatten && vo) ? refPeriod : hr;
+    Tbase = (p_flatten && vo) ? vp_tb(hr) : hr;
     minHop = max(4, 0.0001 * src_sr);
     Tout = clamp(Tbase / rEff, minHop, 0.4 * src_sr);
     hlU = min(hl, 24 * Tout); hrU = min(hr, 24 * Tout);
@@ -3390,6 +3579,8 @@ function eng_step(vi, r) local(v, N, lpA, guard, living, gi, gs, x, w, sl, sr, q
 function block_consts() local(lsn) (
   vr_k = src_sr / srate;
   vr_normGain = p_norm ? f32(f32(0.89) / max(f32(0.000001), D_PEAK)) : 1;
+  // (Voice Loudness: to -16 LUFS measured where the file is voiced, no higher than the peak's -1 dB)
+  p_norm && p_normLoud && D_LMS > 0 ? vr_normGain = min(vr_normGain, 10 ^ ((-16 - (-0.691 + 10 * log10(D_LMS))) / 20));
   lp_active = 0; lp_s = lp_e = lp_len = 0; lp_xf = 1;
   resolveLoop(src_n, p_ls, p_le);
   rl_valid ? (
@@ -3423,7 +3614,7 @@ function voice_begin(vi) local(v, useLp, q, g, pos0) (
     v[F_TVOL] != 1 ? v[F_TGAIN] *= v[F_TVOL];
     p_ndepth != 0 ? v[F_TGAIN] *= 10 ^ (note_db(v[F_NOTE]) / 20);
     !v[F_INIT] ? ( v[F_GAINSM] = v[F_TGAIN]; v[F_BEND] = vr_bendTarget; v[F_INIT] = 1; );
-    useLp = v[F_LPCH] && p_formant && D_LPC && !p_grain;
+    useLp = v[F_LPCH] && p_formant && D_LPC && !p_grain && p_fmtAmt >= 1 && p_fMul == 1;   // (the formant engine keeps them whole: a part or a shift is PSOLA's)
     v[F_USELP] = useLp;
     v[F_UGR] = vr_useGrains;
     useLp && !v[F_EINIT] ? (
@@ -3732,16 +3923,23 @@ function voice_tick(vi) local(v, N, lofs, vib, onset, semis, r, env, l, rr, lpA,
           sp = gs[G_C1] + ps_d * gs[G_G];
           w = gs[G_FRZ] > 0
             // (frozen: flat over its period, raised-cosine ramps centred half a period out: two neighbours sum to 1)
-            ? hannAt(0.5 * clamp(0.5 + (0.5 * gs[G_RH] - abs(ps_d)) / gs[G_FRZ], 0, 1))
+            ? hannAt(0.5 * clamp(0.5 + (0.5 * gs[G_RH] - abs(ps_d)) / gs[G_FRZ], 0, 1)) * gs[G_FRAC]
             : hannAt(0.5 + 0.5 * ps_d / (ps_d < 0 ? gs[G_LH] : gs[G_RH]));
           // (Loop: cut for a beat, faded over the last millisecond)
           gs[G_FO] >= 0 ? ( w *= clamp(gs[G_FO] / lw_fade, 0, 1); gs[G_FO] -= 1; gs[G_FO] < 0 ? gs[G_ACT] = 0; );
           ps_ws += w;
+          gs[G_FRZ] > 0 ? w *= gs[G_VCOMP];   // (after ps_ws: the made-up level must not be divided out)
           aa_on ? (
             // (Anti-alias: the sinc of the grain's read step; it also reads between samples far more exactly than readS)
             ff = aa_level(abs(gs[G_G]));
             sl = aa_read(D_C0, N, sp, ff); sR = D_C1 == D_C0 ? sl : aa_read(D_C1, N, sp, ff);
           ) : ( sl = readS(D_C0, N, sp); sR = readS(D_C1, N, sp); );
+          // (AIR: the periodic part as the mean of this and the periods either side; the rest scaled)
+          p_air != 1 && gs[G_PER] > 0 ? (
+            vb_p = gs[G_PER];   // (not bp: the filter's band-pass is a global of that name)
+            vb_h = (readS(D_C0, N, sp - vb_p) + sl + readS(D_C0, N, sp + vb_p)) * (1 / 3); sl = vb_h + p_air * (sl - vb_h);
+            vb_h = (readS(D_C1, N, sp - vb_p) + sR + readS(D_C1, N, sp + vb_p)) * (1 / 3); sR = vb_h + p_air * (sR - vb_h);
+          );
           gs[G_W2] > 0 ? (
             sl = sl * (1 - gs[G_W2]) + readS(D_C0, N, sp - gs[G_SHIFT]) * gs[G_W2];
             sR = sR * (1 - gs[G_W2]) + readS(D_C1, N, sp - gs[G_SHIFT]) * gs[G_W2];
@@ -5408,7 +5606,13 @@ function g_draw_display() local(h) (
   : g_tiph == 612 || (g_pop && g_mopen == 20) ? sprintf(#g_disp, "STEAL = %s", g_enum(147, floor(slider109 + 0.5)))
   : g_tiph == 613 || (g_pop && g_mopen == 21) ? sprintf(#g_disp, "SAME NOTE = %s", g_enum(148, floor(slider110 + 0.5)))
   : g_tiph == 614 ? strcpy(#g_disp, slider124 > 0.5 ? "ANTI-ALIAS = ON" : "ANTI-ALIAS = OFF")
-  : h >= 100 && h < 200 ? ( sprintf(#g_disp, "%s = %s", G_KN[(h - 100) * 16 + 9], g_vtext(G_KN[(h - 100) * 16 + 3], g_get(G_KN[(h - 100) * 16 + 3]))); )
+  : h == 1310 ? strcpy(#g_disp, slider14 > 0.5 ? "PITCH FLATTEN = ON" : "PITCH FLATTEN = OFF")
+  : h == 1311 ? strcpy(#g_disp, slider12 > 0.5 ? "FORMANT HOLD = ON" : "FORMANT HOLD = OFF")
+  : h == 1312 ? strcpy(#g_disp, g_ov == 7 ? "VOICE VIEW = SHOWN" : "VOICE VIEW")
+  : h == 1313 || h == 1314 ? strcpy(#g_disp, slider145 > 0.5 ? "NORMALIZE TO = VOICE LOUDNESS" : "NORMALIZE TO = PEAK")
+  : h == 1315 ? strcpy(#g_disp, "AUTO RANGE") : h == 1316 ? strcpy(#g_disp, "AUTO LOOP")
+  : h == 1317 ? strcpy(#g_disp, g_plon ? "PITCH LINE = ON" : "PITCH LINE = OFF")
+  : g_kof(h) >= 0 ? ( sprintf(#g_disp, "%s = %s", G_KN[g_kof(h) * 16 + 9], g_vtext(G_KN[g_kof(h) * 16 + 3], g_get(G_KN[g_kof(h) * 16 + 3]))); )
   : h >= 200 && h < 300 ? ( sprintf(#g_disp, "%s = %s", G_SW[(h - 200) * 12 + 4], g_swon(G_SW[(h - 200) * 12 + 2]) ? "ON" : "OFF"); )
   : h >= 300 && h < 305 ? strcpy(#g_disp, h == 300 ? "OPEN SAMPLE" : h == 301 ? "AUTO ROOT" : h == 302 ? "KEYBOARD" : h == 303 ? "OPTIONS" : "MOD PAGE")
   : h == 711 ? sprintf(#g_disp, "VEL CURVE = %s", g_vtext(25, g_get(25)))
@@ -5429,8 +5633,8 @@ function g_draw_display() local(h) (
 // ---- tooltip (not scaled, as the VST3's TooltipWindow): name in bold, then the explanation ----
 function g_tip_text(h) local(b, off) (
   #g_tip = "";
-  h >= 100 && h < 200 ? (
-    b = G_KN + (h - 100) * 16; off = g_off(b[5]);
+  g_kof(h) >= 0 ? (
+    b = G_KN + g_kof(h) * 16; off = g_off(b[5]);
     sprintf(#g_tip, "%s: %s", b[9], b[10]);
     off ? ( strcat(#g_tip, "\n"); strcat(#g_tip, g_needs(b[5])); )
     : ( strlen(b[11]) > 0 ? ( strcat(#g_tip, "\n"); strcat(#g_tip, b[11]); ); strcat(#g_tip, "\n"); strcat(#g_tip, b[12]); );
@@ -5445,6 +5649,13 @@ function g_tip_text(h) local(b, off) (
   : h == 630 ? strcpy(#g_tip, "ARPEGGIATOR: Plays the held keys one at a time\nClick the tag: on / off")
   : h == 631 ? strcpy(#g_tip, "GRANULAR ENGINE: Plays the sample as overlapping grains (the engine GRAIN)\nClick the tag: on / off (off = the engine used before)")
   : h == 619 ? strcpy(#g_tip, "ENGINE: How the sample is played\nTAPE as recorded, VOICE for voices (PSOLA), BEATS for loops and beats, SPECTRAL for chords and pads, GRAIN as grains\nClick: choose")
+  : h == 1310 ? strcpy(#g_tip, "PITCH FLATTEN: Evens out pitch wobble in the voice (the knob: how far)\nClick: on / off")
+  : h == 1311 ? strcpy(#g_tip, "FORMANT HOLD: Keeps the vowel colour when the pitch changes (the knob: how much)\nClick: on / off")
+  : h == 1312 ? strcpy(#g_tip, "VOICE: Shows every control of the VOICE engine and the sample's pitch on the screen (click again: the waveform)")
+  : h == 1313 || h == 1314 ? strcpy(#g_tip, "NORMALIZE TO: PEAK raises the level to just below clipping; VOICE sets the voiced part's loudness to -16 LUFS (its peaks stay below -1 dB)\nNeeds NORMALIZE on")
+  : h == 1315 ? strcpy(#g_tip, "AUTO RANGE: Puts START and SUSTAIN LOOP on the longest voiced part of the sample")
+  : h == 1316 ? strcpy(#g_tip, "AUTO LOOP: Narrows SUSTAIN LOOP to the period (or periods) inside it whose seam is least heard")
+  : h == 1317 ? strcpy(#g_tip, "PITCH: Shows the sample's pitch over the waveform (the line breaks where the sample has no pitch)")
   : h == 304 ? strcpy(#g_tip, "MOD: Shows the second page (velocity and note curves, ARP, GRAIN); click again to go back")
   : h == 711 ? strcpy(#g_tip, "VEL CURVE: Drag up or down to bend the curve\nDouble-click: reset   Shift+drag: fine")
   : h == 712 ? strcpy(#g_tip, "NOTE CURVE: Drag up or down to bend the curve\nDouble-click: reset   Shift+drag: fine")
@@ -5565,6 +5776,58 @@ function g_narrow_loop(xl) local(N, pos, i, j, lo, hi, md) (
     );
   );
 );
+// ---- Auto range (2026-12-07; AUTO RANGE / AUTO LOOP under the waveform): ga_voiced puts START and the loop on the longest run
+// of voiced marks (the loop without its first and last fifth, where the voice starts and ends); ga_period narrows the
+// loop to the one period in it (or periods, to 64 samples at least) that is most like the periods before and after it (the end runs on into the start as
+// the source ran on into the next period: the seam is least heard). Both return 1 when they set something
+function ga_corr(a, b, M) local(xy, xx, yy) (   // (both channels: a wide stereo file's seam is heard on each side)
+  xy = mem_multiply_sum(D_C0 + a, D_C0 + b, M); xx = mem_multiply_sum(D_C0 + a, D_C0 + a, M); yy = mem_multiply_sum(D_C0 + b, D_C0 + b, M);
+  D_C1 != D_C0 ? ( xy += mem_multiply_sum(D_C1 + a, D_C1 + b, M); xx += mem_multiply_sum(D_C1 + a, D_C1 + a, M); yy += mem_multiply_sum(D_C1 + b, D_C1 + b, M); );
+  xy / sqrt(max(xx * yy, 0.000000000000000000000001));
+);
+function ga_run() local(i, j, best, bi, bj) (   // the longest run of voiced marks: ga_i .. ga_j (marks), 0 when none
+  best = 0; i = 0;
+  while (i < nmk) (
+    MV[i] ? ( j = i; while (j + 1 < nmk && MV[j + 1]) ( j += 1; ); MK[j] - MK[i] > best ? ( best = MK[j] - MK[i]; bi = i; bj = j; ); i = j + 1; ) : i += 1;
+  );
+  ga_i = bi; ga_j = bj; best > 0;
+);
+function ga_voiced() local(N, a, b, cut, ok) (
+  N = src_n; ok = 0;
+  smp_ok && nmk >= 4 && N > 0 && ga_run() && ga_j - ga_i >= 6 ? (
+    cut = floor((ga_j - ga_i) / 5); a = ga_i + cut; b = ga_j - cut;
+    g_set(5, MK[ga_i] / N, 0); g_end(5);
+    g_set(8, MK[a] / N, 0); g_end(8); g_set(9, MK[b] / N, 0); g_end(9); g_set(7, 1, 0); g_end(7);
+    g_notify("RANGE: THE LONGEST VOICED RUN"); g_wave_dirty = 1; ok = 1;
+  );
+  ok;
+);
+function ga_period() local(N, s0, e0, i, j, P, Pa, sc, best, bi, bj, ok) (
+  N = src_n; ok = 0;
+  smp_ok && nmk >= 4 && N > 0 ? (
+    s0 = slider8 > 0.5 ? slider9 * N : 0; e0 = slider8 > 0.5 ? slider10 * N : N;
+    slider8 <= 0.5 && ga_run() ? ( s0 = MK[ga_i]; e0 = MK[ga_j]; );
+    best = -9; bi = -1; i = 1;
+    while (i + 2 < nmk) (
+      // (periods together up to 64 samples at least, as Ctrl+click's narrowest loop: a high voice's one period is
+      // shorter than the engine plays as a loop)
+      j = i + 1; while (j + 1 < nmk && MK[j] - MK[i] < 64 && MV[j]) ( j += 1; );
+      MK[i] >= s0 && MK[j] <= e0 && MV[i - 1] && MV[i] && MV[j] && j + 1 < nmk && MV[j + 1] && MK[j] - MK[i] >= 64 ? (
+        P = MK[j] - MK[i]; Pa = MK[i] - MK[i - (j - i) >= 0 ? i - (j - i) : 0];
+        P <= 4096 && MK[j] + P < N && MK[i] - P >= 0 && abs(P - Pa) < 0.1 * P ? (
+          sc = ga_corr(MK[i], MK[j], P) + ga_corr(MK[i] - P, MK[j] - P, P);   // (what follows the end against the start; what leads to the start against the end)
+          sc > best ? ( best = sc; bi = i; bj = j; );
+        );
+      );
+      i += 1;
+    );
+    bi >= 0 ? (
+      g_set(8, MK[bi] / N, 0); g_end(8); g_set(9, MK[bj] / N, 0); g_end(9); g_set(7, 1, 0); g_end(7);
+      g_notify(bj - bi > 1 ? "SUSTAIN LOOP: THE SMOOTHEST PERIODS" : "SUSTAIN LOOP: THE SMOOTHEST PERIOD"); g_wave_dirty = 1; ok = 1; ga_score = best;
+    );
+  );
+  ok;
+);
 // a loop point dragged towards the other stops where the loop is still one the engine plays
 function g_usable(cand, low, other, own) local(N, c, k, res, done) (
   N = src_n; res = cand;
@@ -5592,11 +5855,11 @@ function g_usable(cand, low, other, own) local(N, c, k, res, done) (
 C_FAINT = 0xb0c8da; C_EDGE = 0x8db0c7; C_LAMPOFF = 0xbec8d2; C_DKTRK = 0x34506a; C_DKVAL = 0xbed2e4; C_DKAX = 0x7f9ab2;
 G_OX0 = 12; G_OY0 = 12; G_OX1 = 1140; G_OY1 = 260;          // the screen
 G_SDX = 26; G_SDY0 = 464; G_SDY1 = 556; G_SKY = 566; G_SKH = 22;   // the selector's display and keys
-function g_vname(v) ( v == 1 ? "AMP ENV" : v == 2 ? "FILTER ENV" : v == 3 ? "PITCH ENV" : v == 4 ? "VIBRATO" : v == 5 ? "LFO 1" : v == 8 ? "GRAIN" : v == 9 ? "ARP" : v == 10 ? "PATTERN" : v == 11 ? "TABLE" : "LFO 2"; );
+function g_vname(v) ( v == 7 ? "VOICE" : v == 1 ? "AMP ENV" : v == 2 ? "FILTER ENV" : v == 3 ? "PITCH ENV" : v == 4 ? "VIBRATO" : v == 5 ? "LFO 1" : v == 8 ? "GRAIN" : v == 9 ? "ARP" : v == 10 ? "PATTERN" : v == 11 ? "TABLE" : "LFO 2"; );
 function g_kname(v) ( v == 1 ? "AMP" : v == 2 ? "FILTER" : v == 3 ? "PITCH" : v == 4 ? "VIB" : v == 5 ? "LFO 1" : "LFO 2"; );
 // in use (its lamp lit, its shape drawn): AMP always, FILTER ENV with the filter on and an AMOUNT, PITCH ENV with an
 // AMOUNT, VIBRATO with a DEPTH, an LFO with a DEST
-function g_inuse(v) ( v == 1 ? 1 : v == 2 ? slider59 > 0.5 && slider70 != 0 : v == 3 ? slider123 != 0 : v == 4 ? slider21 > 0
+function g_inuse(v) ( v == 7 ? g_vctl() : v == 1 ? 1 : v == 2 ? slider59 > 0.5 && slider70 != 0 : v == 3 ? slider123 != 0 : v == 4 ? slider21 > 0
                       : v == 5 ? slider71 >= 0.5 : v == 8 ? floor(slider125 + 0.5) == 4 : v == 9 || v == 10 || v == 11 ? slider27 > 0.5 : slider81 >= 0.5; );
 // the six sections: x and width (ENV 73.5, VIB / LFO 57; 4.7 apart, 11.8 between the groups)
 // (VIB, LFO 1, LFO 2: three equal rooms from the group line (264.15) to the display's slanted inner edge at its middle
@@ -5716,11 +5979,11 @@ function g_set_view(v) ( g_ov = g_ov == v ? 0 : v; g_box_k = -1; g_mopen = 0; );
 // ---- the view on the screen ----
 // a white tag (the view's name, its lamp) and "◀ WAVE" (back to the waveform)
 function g_draw_ovtags() local(w, h, x) (
-  g_fontpx(12, 0); gfx_measurestr(g_vname(g_ov), w, h); w = ceil(w / G_FS) + 20 + 12;
+  g_fontpx(12, 0); gfx_measurestr(g_vname(g_ov), w, h); w = ceil(w / G_FS) + 20 + (g_ov == 7 ? 0 : 12);   // (VOICE: no lamp)
   x = G_OX0 + 12;
   g_pass == 0 ? ( g_col(C_PLATE); g_fillrr(SX(x), SY(G_OY0 + 10), SL(w), SL(20), SL(8));
-                  g_col(g_inuse(g_ov) ? (g_ov >= 5 && g_ov <= 6 ? C_ORANGE : C_ONC) : C_LAMPOFF); gfx_circle(SX(x + 13), SY(G_OY0 + 20), SL(3.5), 1, 1); );
-  g_col(C_INK); g_font(12, 0); g_text(g_vname(g_ov), x + 12, G_OY0 + 10, w - 12, 20, 1);
+                  g_ov != 7 ? ( g_col(g_inuse(g_ov) ? (g_ov >= 5 && g_ov <= 6 ? C_ORANGE : C_ONC) : C_LAMPOFF); gfx_circle(SX(x + 13), SY(G_OY0 + 20), SL(3.5), 1, 1); ); );
+  g_col(C_INK); g_font(12, 0); g_ov == 7 ? g_text(g_vname(g_ov), x, G_OY0 + 10, w, 20, 1) : g_text(g_vname(g_ov), x + 12, G_OY0 + 10, w - 12, 20, 1);
   x = G_OX1 - 12 - 70;
   g_pass == 0 ? ( g_col(g_press == 810 || (!g_press && g_hover == 810) ? C_TINT : C_PLATE); g_fillrr(SX(x), SY(G_OY0 + 10), SL(70), SL(20), SL(8));
                   g_col(C_INK); gfx_triangle(SX(x + 14), SY(G_OY0 + 20), SX(x + 18.5), SY(G_OY0 + 16), SX(x + 18.5), SY(G_OY0 + 24)); );
@@ -5739,10 +6002,112 @@ function g_axis(x0, x1, y, span, unit) local(st, m, k, n, x, t) (   // (EEL name
 );
 G_GX0 = G_OX0 + 196; G_GX1 = G_OX1 - 154; G_GY0 = G_OY0 + 47; G_GY1 = G_OY1 - 40;
 // the graph's right end: 17 from the nearest knob on the right (+ 6 for the end point's handle on the ENV views)
-function g_ovgx1() ( g_ov == 2 || g_ov == 3 ? G_OX1 - 211 : g_ov == 4 ? G_OX1 - 148 : g_ov >= 5 ? G_OX1 - 196 : G_GX1; );
+function g_ovgx1() ( g_ov == 7 ? G_VVX - 22.5 - 17 : g_ov == 2 || g_ov == 3 ? G_OX1 - 211 : g_ov == 4 ? G_OX1 - 148 : g_ov >= 5 ? G_OX1 - 196 : G_GX1; );
+// ---- the VOICE view (2026-12-07) ----
+// the pitch line: per screen column the mean pitch of its voiced marks in cents from refPeriod (the pitch FLATTEN evens
+// out to), joined while the marks stay voiced. g_pl_range: the range shown (+-, cents), the 95th percentile of the voiced
+// marks' distance from refPeriod, 100 .. 1200 (made again when the marks change)
+function g_pl_range() local(i, c, n, k, acc, key) (
+  key = nmk * 7.31 + refPeriod * 3.17 + smp_ok;
+  key !== g_pl_key ? (
+    g_pl_key = key; memset(G_TMP2, 0, 97); n = 0;
+    i = 0; loop(nmk, MV[i] && MP[i] > 1 && refPeriod > 1 ? ( c = abs(1200 * log(refPeriod / MP[i]) / log(2)); G_TMP2[min(96, floor(c / 25))] += 1; n += 1; ); i += 1);
+    acc = 0; k = 0; while (k < 96 && acc < 0.95 * n) ( acc += G_TMP2[k]; k += 1; );
+    g_plr = clamp((k + 1) * 25 * 1.15, 100, 1200);
+  );
+  g_plr;
+);
+// the line from x0 to x1 (the whole sample), y0 .. y1 (+- the range); th in window pixels; the colour set before
+// a mark's pitch in cents from refPeriod
+function g_plc(i) ( 1200 * log(refPeriod / MP[i]) / log(2); );
+// The line's columns, made again only when the sample, the place or the size changes (g_plkey): per window pixel column
+// the mean pitch of its voiced marks (each the median of it and its voiced neighbours, so one mark off by an octave
+// makes no spike), gaps of up to 8 columns without an unvoiced mark bridged, runs shorter than 3 columns dropped, then
+// a moving average of G_PLSM base units each side inside each run (the raw columns stepped and zigzagged: "jaggy").
+// (EEL names ignore case: ns, not N beside n; xa, not X0 beside x0)
+// (a long sample: about 3 marks a column are read, every st-th: 24000 marks cost 20 ms read whole)
+G_PLSM = 3;
+function g_plcols(xa, xb, ymid, sc, lim) local(ns, w, i, st, col, c0, c1, c2, c, d, k, r, s0, n, a, b, key) (
+  ns = src_n; w = min(2600, floor(xb) - floor(xa) + 1); r = max(0, floor(SL(gmem[16603] > 0 ? gmem[16603] - 1 : G_PLSM) + 0.5));
+  key = floor(xa) * 1.31 + w * 7.7 + ymid * 3.3 + sc * 1000.7 + lim * 0.11 + nmk * 5.9 + refPeriod * 2.3 + ns * 0.017 + r * 13.1 + smp_ok;
+  key !== g_plkey ? ( g_plkey = key; g_plw = w;
+    memset(PLY, 0, w); memset(PLT, 0, w); memset(PLS, 0, w);
+    st = max(1, floor(nmk / max(1, w * 3)));
+    i = 0; while (i < nmk) (
+      col = clamp(floor((xb - xa) * MK[i] / ns), 0, w - 1);
+      MV[i] && MP[i] > 1 ? (
+        c0 = g_plc(i); c1 = i > 0 && MV[i - 1] && MP[i - 1] > 1 ? g_plc(i - 1) : c0; c2 = i + 1 < nmk && MV[i + 1] && MP[i + 1] > 1 ? g_plc(i + 1) : c0;
+        PLY[col] += max(min(c0, c1), min(max(c0, c1), c2)); PLS[col] += 1;
+      ) : PLT[col] = 2;   // (2: an unvoiced mark: no bridge across it)
+      i += st);
+    c = 0; loop(w, PLS[c] > 0 ? ( PLY[c] /= PLS[c]; PLT[c] = 1; ) : ( PLT[c] = PLT[c] == 2 ? 3 : 0; ); c += 1);   // (3: no line, a break)
+    // bridge: from a column with the line to the next one, up to 8 columns apart, no break between
+    c = 0; while (c < w) ( PLT[c] == 1 ? ( d = c + 1; while (d < w && d <= c + 9 && PLT[d] == 0) ( d += 1; );
+        d < w && d <= c + 9 && PLT[d] == 1 && d > c + 1 ? ( k = c + 1; while (k < d) ( PLY[k] = PLY[c] + (PLY[d] - PLY[c]) * (k - c) / (d - c); PLT[k] = 1; k += 1; ); );
+        c = d; ) : c += 1; );
+    // runs: drop the short ones, average the rest (r columns each side, cut at the run's ends)
+    c = 0; while (c < w) ( PLT[c] == 1 ? ( a = c; while (c < w && PLT[c] == 1) ( c += 1; ); b = c;
+        b - a < 3 ? ( k = a; loop(b - a, PLT[k] = 0; k += 1); ) : (
+          s0 = 0; n = 0; k = a; loop(min(r, b - a), s0 += PLY[k]; n += 1; k += 1);
+          k = a; loop(b - a, k + r < b ? ( s0 += PLY[k + r]; n += 1; ); k - r - 1 >= a ? ( s0 -= PLY[k - r - 1]; n -= 1; ); PLS[k] = s0 / n; k += 1);
+          k = a; loop(b - a, PLY[k] = ymid - clamp(PLS[k], -lim, lim) * sc; k += 1);
+        ); ) : c += 1; );
+  );
+);
+// the line from x0 to x1 (the whole sample), y0 .. y1 (+- the range); th in window pixels; the colour set before.
+// Joined every 2nd column with th / 0.5 antialiased lines side by side (g_line's end circles at every joint cost more).
+function g_pline(x0, x1, y0, y1, th) local(xa, xb, ymid, sc, lim, c, a, b, k, xp, yp, xq, yq, dx, dy, len, nx, ny, nn, j, o) (
+  lim = g_pl_range();
+  smp_ok && src_n > 0 && nmk > 1 && refPeriod > 1 ? (
+    xa = SX(x0); xb = SX(x1); ymid = SY((y0 + y1) / 2); sc = (SY(y1) - SY(y0)) / 2 / lim;
+    g_plcols(xa, xb, ymid, sc, lim);
+    nn = max(1, floor(th * 2 + 0.5));
+    c = 0; while (c < g_plw) ( PLT[c] == 1 ? ( a = c; while (c < g_plw && PLT[c] == 1) ( c += 1; ); b = c - 1;
+        xp = floor(xa) + a + 0.5; yp = PLY[a]; k = a;
+        while (k < b) ( k = min(b, k + 2); xq = floor(xa) + k + 0.5; yq = PLY[k];
+          dx = xq - xp; dy = yq - yp; len = sqrt(dx * dx + dy * dy); nx = -dy / len; ny = dx / len;
+          j = 0; loop(nn, o = -th / 2 + (j + 0.5) * th / nn; gfx_line(xp + nx * o, yp + ny * o, xq + nx * o, yq + ny * o, 1); j += 1);
+          xp = xq; yp = yq; );
+        th >= 2 ? ( gfx_circle(floor(xa) + a + 0.5, PLY[a], th / 2 - 0.5, 1, 1); gfx_circle(xp, yp, th / 2 - 0.5, 1, 1); );
+      ) : c += 1; );
+  );
+);
+// FLATTEN's / FORMANT's lamp and name above its amount knob (94, 95): g_lmx, g_lmw, g_lmy (base units)
+function g_lm_geo(k) local(w, h) (
+  g_kgeo(k); g_fontpx(11, 0); gfx_measurestr(k == 94 ? "FLATTEN" : "FORMANT", w, h);
+  g_lmw = 7 + 4 + w; g_lmx = g_kcx - g_lmw / 2; g_lmy = g_kcy - g_kr - 22;
+);
+function g_draw_vview(gx1) local(k, x, on, ym, lim, xl, xr) (
+  // the groups' names (as the GRAIN view's) and the line before TONE
+  g_col(C_DKVAL); g_font(11, 1);
+  g_text("PITCH", 24, 46, 120, 14, 0); g_text("HOLD", G_VVX - 22.5, 46, 120, 14, 0); g_text("TONE", 1016.5, 46, 80, 14, 0);
+  g_pass == 0 ? ( g_col(C_DKTRK); gfx_rect(SX(1004.5) - SL(0.6), SY(50), max(1, SL(1.2)), SL(196), 1); );
+  // FLATTEN / FORMANT: lamp (on: green) and name
+  k = 94; loop(2,
+    g_lm_geo(k); on = k == 94 ? slider14 > 0.5 : slider12 > 0.5;
+    g_pass == 0 ? ( g_col(on ? C_ONC : C_DKAX); gfx_circle(SX(g_lmx + 3.5), SY(g_lmy + 7), SL(3.5), 1, 1); );
+    g_col(C_PLATE); g_font(11, 0); g_text(k == 94 ? "FLATTEN" : "FORMANT", g_lmx + 11, g_lmy, g_lmw - 11 + 4, 14, 0);
+    k += 1);
+  // the pitch line over the whole sample: the reference (dashed), the loop (yellow) while SUSTAIN LOOP is on
+  lim = g_pl_range(); ym = (G_GY0 + G_GY1) / 2;
+  g_pass == 0 ? (
+    g_col(C_DKTRK); gfx_rect(SX(G_GX0), SY(G_GY1), SX(gx1) - SX(G_GX0), max(1, SL(1.2)), 1);
+    smp_ok && refPeriod > 1 ? ( g_col(C_DKAX); x = G_GX0; while (x < gx1) ( gfx_rect(SX(x), SY(ym) - SL(0.6), SL(min(5, gx1 - x)), max(1, SL(1.2)), 1); x += 10; ); );
+    smp_ok && slider8 > 0.5 ? ( g_col(C_YEL); xl = G_GX0 + (gx1 - G_GX0) * g_loopLo(); xr = G_GX0 + (gx1 - G_GX0) * g_loopHi();
+      gfx_rect(SX(xl) - SL(0.6), SY(G_GY0), max(1, SL(1.2)), SY(G_GY1) - SY(G_GY0), 1);
+      gfx_rect(SX(xr) - SL(0.6), SY(G_GY0), max(1, SL(1.2)), SY(G_GY1) - SY(G_GY0), 1); );
+    g_col(C_PLATE); g_pline(G_GX0, gx1, G_GY0, G_GY1, SL(2));
+  );
+  smp_ok && refPeriod > 1 ? (
+    g_col(C_DKAX); g_font(10, 0);
+    g_vtext(3, floor(69 + 12 * log(src_sr / refPeriod / 440) / log(2) + 0.5)); g_text(#g_vt, G_GX0 + 2, ym - 15, 60, 12, 0);
+    sprintf(#g_ax, "%c%c%d ct", 0xC2, 0xB1, floor(lim + 0.5)); g_text(#g_ax, G_GX0 + 2, G_GY0 - 2, 80, 12, 0);
+    g_axis(G_GX0, gx1, G_GY1 + 4, src_n / src_sr, 1);
+  );
+);
 function g_draw_ovgraph() local(n, k, hot, x, y, mid, amp, gx1, vv, st, lv, ss, cvm) (
   gx1 = g_ovgx1();
-  g_ov <= 3 ? (
+  g_ov == 7 ? g_draw_vview(gx1) : g_ov <= 3 ? (
     n = g_env_pts(g_ov, G_GX0, gx1, G_GY0, G_GY1, 1);
     g_pass == 0 ? (
       g_col(C_DKTRK); gfx_rect(SX(G_GX0), SY(G_GY1), SX(gx1) - SX(G_GX0), max(1, SL(1.2)), 1);
@@ -6306,6 +6671,78 @@ function g_v2_hit(x, y) local(h) (
   );
   h;
 );
+// ---- 2026-12-07 (docs/gui_v2/PLAN.md, mock10_A_main): the VOICE plate's button that opens the VOICE view, NORMALIZE's
+// PEAK / VOICE, AUTO RANGE / AUTO LOOP / PITCH under the waveform, the pitch line over the waveform ----
+// the open button: right of the engine's tag, as high as the tag
+function g_vbtn_geo() ( g_vbx = G_ETX + g_etag_w() + 6; g_vby = G_ETY; );
+function g_draw_vbtn() local(x, y, pk, hot) (
+  g_vbtn_geo(); x = g_vbx; y = g_vby; pk = g_ov == 7; hot = g_press == 1312;
+  g_pass == 0 ? (
+    g_rrbox(SX(x), SY(y), SL(20), SL(20), SL(5), SL(1.5), C_FRAME, pk ? C_INK : hot ? C_TINT : C_PLATE);   // (as high as the tag: 20)
+    g_col(pk ? C_INVINK : C_INK);
+    g_line(SX(x + 6.5), SY(y + 13.5), SX(x + 13.5), SY(y + 6.5), SL(1.8));
+    g_line(SX(x + 8), SY(y + 6.5), SX(x + 13.5), SY(y + 6.5), SL(1.8)); g_line(SX(x + 13.5), SY(y + 6.5), SX(x + 13.5), SY(y + 12), SL(1.8));
+  );
+);
+// NORMALIZE (switch 0): its name, the switch, then PEAK / VOICE, the three centred in the column (576): sets the switch's
+// xr (G_SW[0]); g_nzx / g_nzy the two parts' outer corner (as the switch's), g_nzw0 / g_nzw1 their widths
+function g_nz_geo() local(b, w, h, lw, tot) (
+  b = G_SW;
+  b[9] <= 0 ? ( g_fontpx(11, 0); gfx_measurestr(b[3], w, h); b[9] = w / G_FS; );
+  g_fontpx(10, 1); gfx_measurestr("PEAK", w, h); g_nzw0 = ceil(w) + 14; gfx_measurestr("VOICE", w, h); g_nzw1 = ceil(w) + 14;
+  lw = ceil(b[9]); tot = lw + 6 + 30.75 + 8 + g_nzw0 + g_nzw1;
+  b[0] = floor(576 - tot / 2 + lw + 6 + 30 + 0.5); g_nzx = b[0] + 0.75 + 8; g_nzy = floor(b[1] + 0.5) - 0.75;
+);
+function g_draw_nz() local(on, v, x, w) (
+  on = slider5 > 0.5; v = slider145 > 0.5;
+  g_pass == 0 ? (
+    g_col(on ? C_FRAME : C_DIS); g_fillrr(SX(g_nzx), SY(g_nzy), SL(g_nzw0 + g_nzw1), SL(17.5), SL(8.75));
+    g_col(C_PLATE); g_fillrr(SX(g_nzx + 1.5), SY(g_nzy + 1.5), SL(g_nzw0 + g_nzw1 - 3), SL(14.5), SL(7.25));
+    x = v ? g_nzx + g_nzw0 : g_nzx; w = v ? g_nzw1 : g_nzw0;
+    g_col(on ? C_INK : C_DIS); g_fillrr(SX(x + 1.5), SY(g_nzy + 1.5), SL(w - 3), SL(14.5), SL(7.25));
+  );
+  g_font(10, 1);
+  g_col(v ? (on ? C_INK : C_DISTX) : C_INVINK); g_text("PEAK", g_nzx, g_nzy, g_nzw0, 17.5, 1);
+  g_col(v ? C_INVINK : (on ? C_INK : C_DISTX)); g_text("VOICE", g_nzx + g_nzw0, g_nzy, g_nzw1, 17.5, 1);
+);
+// AUTO RANGE, AUTO LOOP, PITCH: white pills after the sample's info (its text measured), on the info's line
+// (g_fontpx's widths are base units as drawn: not / G_FS, which the tags use to copy JUCE's widths)
+function g_ibname(i) ( i == 0 ? "AUTO RANGE" : i == 1 ? "AUTO LOOP" : "PITCH"; );
+function g_ib_geo() local(w, h) (
+  g_fontpx(10, 0); gfx_measurestr(#g_info, w, h); g_ibx0 = G_WX + 14 + ceil(w) + 12; g_iby = G_WY + G_WH - 21.5;
+  g_fontpx(10, 1); gfx_measurestr(g_ibname(0), w, h); g_ibw0 = ceil(w) + 16;
+  gfx_measurestr(g_ibname(1), w, h); g_ibw1 = ceil(w) + 16; gfx_measurestr(g_ibname(2), w, h); g_ibw2 = ceil(w) + 16;
+  g_ibx1 = g_ibx0 + g_ibw0 + 6; g_ibx2 = g_ibx1 + g_ibw1 + 12;
+);
+function g_draw_ib() local(i, x, w, hot) (
+  smp_ok && !g_ovon() ? (
+    g_ib_geo();
+    i = 0; loop(3, x = i == 0 ? g_ibx0 : i == 1 ? g_ibx1 : g_ibx2; w = i == 0 ? g_ibw0 : i == 1 ? g_ibw1 : g_ibw2;
+      hot = g_press == 1315 + i || (!g_press && g_hover == 1315 + i);
+      g_pass == 0 ? ( g_col(i == 2 && g_plon ? C_ONC : hot ? C_TINT : C_PLATE); g_fillrr(SX(x), SY(g_iby), SL(w), SL(15), SL(7.5)); );
+      g_col(C_INK); g_font(10, 1); g_text(g_ibname(i), x, g_iby, w, 15, 1);
+      i += 1);
+  );
+);
+function g_draw_vnew() (
+  // the pitch line over the waveform (PITCH on): white on a navy edge, over the dots
+  g_pass == 0 && g_plon && smp_ok && !g_ovon() ? (
+    g_col(C_SCR); g_pline(G_WX + g_wxof(0), G_WX + g_wxof(1), G_WY + 44, G_WY + 224, SL(4.5));
+    g_col(C_PLATE); g_pline(G_WX + g_wxof(0), G_WX + g_wxof(1), G_WY + 44, G_WY + 224, SL(2));
+  );
+  g_draw_ib();
+  !g_page && g_vctl() ? g_draw_vbtn();
+  g_draw_nz();
+);
+function g_new_hit(x, y) local(h, k) (
+  h = 0;
+  !g_page && g_ov == 7 && g_ovon() ? ( k = 0; loop(2, g_lm_geo(94 + k); !h && x >= g_lmx - 3 && x < g_lmx + g_lmw + 3 && y >= g_lmy - 2 && y < g_lmy + 16 ? h = 1310 + k; k += 1); );
+  !h && !g_page && g_vctl() ? ( g_vbtn_geo(); x >= g_vbx && x < g_vbx + 20 && y >= g_vby && y < g_vby + 20 ? h = 1312; );
+  !h && y >= g_nzy && y < g_nzy + 17.5 && x >= g_nzx && x < g_nzx + g_nzw0 + g_nzw1 ? h = x < g_nzx + g_nzw0 ? 1313 : 1314;
+  !h && smp_ok && !g_ovon() ? ( g_ib_geo(); y >= g_iby && y < g_iby + 15 ? (
+    x >= g_ibx0 && x < g_ibx0 + g_ibw0 ? h = 1315 : x >= g_ibx1 && x < g_ibx1 + g_ibw1 ? h = 1316 : x >= g_ibx2 && x < g_ibx2 + g_ibw2 ? h = 1317; ); );
+  h;
+);
 // the menus: FILTER TYPE on the page; DEST, SYNC, MODE of each LFO beside its view's tag (dark)
 g_menu(782, 458, 108, 58, -1, 0);   // (2026-12-06, the user: 9 from the slanted edge, was 12)
 
@@ -6327,6 +6764,7 @@ function g_under(x, y) local(h, k, b) (
   !h && g_emenu && x >= G_EMX && x < G_EMX + G_EMW && y >= G_EMY && y < G_EMY + G_EMH ? h = 621 + clamp(floor((y - G_EMY - 4) / G_EMIH), 0, 4);
   !h && !g_page && x >= G_ETX && x < G_ETX + g_etag_w() && y >= G_ETY && y < G_ETY + 20 ? h = 619;
   !h ? h = g_v2_hit(x, y);
+  !h ? h = g_new_hit(x, y);
   !h && !g_page && floor(slider125 + 0.5) == 4 && x >= G_TBKX - 92 && x < G_TBKX + 92 && y >= G_GRH_Y && y < G_GRH_Y + 20 ? h = 632;
   !h ? ( k = 0; loop(5, g_btn_rect(k); !h && x >= g_bx && x < g_bx + g_bw && y >= g_by && y < g_by + g_bh ? h = 300 + k; k += 1); );
   !h ? ( k = 0; loop(G_NSW, g_sshown(k) ? ( g_swgeo(k); !h && x >= g_sw_x0 && x < g_sw_x0 + g_sw_w && y >= g_ty - 4 && y < g_ty + 20 ? h = 200 + k; ); k += 1); );
@@ -6335,7 +6773,7 @@ function g_under(x, y) local(h, k, b) (
   !h && g_page ? h = g_cv_hit(x, y);   // (the VELOCITY / NOTE graphs)
   !h && g_page && x >= G2GX && x < G2GX + G2GW && y >= G2GY && y < G2GY + G2GH ? h = 636;   // (the GRAIN window: opens the GRAIN view)
   !h && g_page && x >= G2AX && x < G2AX + G2AW && y >= G2AY && y < G2AY + G2AH ? h = 637;   // (the ARP display: the ARP view)
-  !h ? ( k = 0; loop(G_NKN, g_kshown(k) ? ( g_kgeo(k); !h && x >= g_kcx - g_kw / 2 && x < g_kcx + g_kw / 2 && y >= g_kcy - g_kr - 22 && y < g_kcy + g_kr + 22 ? h = 100 + k; ); k += 1); );
+  !h ? ( k = 0; loop(G_NKN, g_kshown(k) ? ( g_kgeo(k); !h && x >= g_kcx - g_kw / 2 && x < g_kcx + g_kw / 2 && y >= g_kcy - g_kr - 22 && y < g_kcy + g_kr + 22 ? h = g_kid(k); ); k += 1); );
   !h && x >= G_WX && x < G_WX + G_WW && y >= G_WY && y < G_WY + G_WH ? (
     g_ovon() ? h = g_ov_hit(x, y) : ( h = 400; smp_ok ? ( b = g_whit(x - G_WX, y - G_WY); b ? h = 400 + b; ); ); );
   !h && g_kb && x >= 12 && x < 1140 && y >= 632 && y < 740 ? h = 500;
@@ -6447,7 +6885,7 @@ while (gq_r < gq_w) (
 g_last_t > 0 && time_precise() - g_last_t > 0.5 && (g_held_note >= 0 || g_previewing || g_press) ? (
   g_held_note >= 0 ? ( KDOWN[g_held_note] = 0; key_off(g_held_note); g_held_note = -1; );   // (key_off: the arpeggiator lets it go too)
   g_previewing ? ( i = 0; loop(NV, vv = vbase(i); vv[F_PREVIEW] && vv[F_ACT] && vv[F_GATED] ? voice_release(vv); i += 1); g_previewing = 0; );
-  g_press >= 100 && g_press < 200 ? g_end(G_KN[(g_press - 100) * 16 + 3]);
+  g_kof(g_press) >= 0 ? g_end(G_KN[g_kof(g_press) * 16 + 3]);
   g_press == 401 ? slider_automate(2 ^ 5, 1);
   g_press == 450 ? g_gpos_set(-1, 0);   // (a drag on the grains: they go on from where they are)
   g_press >= 701 && g_press <= 703 ? ( g_end(g_ep); g_press == 702 ? g_end(17); );
@@ -6621,6 +7059,8 @@ s_i += 1;
 !(gfx_ext_flags & 2) ? (
 // ================================================================ the panel
 g_now = time_precise();
+g_ov == 7 && !g_vctl() ? g_ov = 0;   // (the VOICE view: only with the Voice engine)
+g_nz_geo();
 !g_inited ? ( g_inited = 1; g_box_k = -1; g_hover = 0; g_press = 0; g_last_t = g_now; g_pop = 0; g_kb = 0; g_animsw = g_anim_off ? 0 : 1;
               g_lastStart = slider6; g_scale_loaded = -1; g_held_note = -1; );
 g_dt = clamp(g_now - g_last_t, 0, 0.1); g_last_t = g_now;
@@ -6704,8 +7144,8 @@ g_downL || g_downR ? (
   g_emenu && (g_h < 619 || g_h > 625) ? g_emenu = 0;
   g_mopen && (g_h < 900 || g_h >= 1000) ? g_mopen = 0;
   g_dbl = g_downL && g_h == g_last_h && g_now - g_last_click < 0.4; g_downL ? ( g_last_click = g_now; g_last_h = g_h; );
-  g_h >= 100 && g_h < 200 ? (
-    g_k = g_h - 100; g_kp = G_KN[g_k * 16 + 3];
+  g_kof(g_h) >= 0 ? (
+    g_k = g_kof(g_h); g_kp = G_KN[g_k * 16 + 3];
     g_off(G_KN[g_k * 16 + 5]) ? g_notify(g_needs_n(G_KN[g_k * 16 + 5]))
     : g_downR ? ( g_box_k = g_k; gmem[73] += 1; strcpy(#g_box, g_vtext(g_kp, g_get(g_kp))); g_box_sel = 1; )
     : g_ctrl || g_dbl ? (
@@ -6745,7 +7185,7 @@ g_downL || g_downR ? (
     g_off(g_h == 711 ? 6 : 5) ? g_notify(g_h == 711 ? "NEEDS VEL ABOVE 0" : "NEEDS NOTE DEPTH")
     : g_ctrl || g_dbl ? ( g_set(g_cp, 0, 0); g_end(g_cp); )
     : ( g_press = g_h; g_drag_y0 = g_my; g_drag_n0 = g_get(g_cp); );
-  ) : g_downL && (g_h == 1300 || g_h == 1301 || g_h == 1302 || g_h == 1775 || g_h == 1776 || g_h == 1777 || g_h == 1788 || g_h == 1789 || (g_h >= 1740 && g_h < 1773)) ? ( g_press = g_h; )
+  ) : g_downL && ((g_h >= 1310 && g_h <= 1317) || g_h == 1300 || g_h == 1301 || g_h == 1302 || g_h == 1775 || g_h == 1776 || g_h == 1777 || g_h == 1788 || g_h == 1789 || (g_h >= 1740 && g_h < 1773)) ? ( g_press = g_h; )
   : g_downL && ((g_h >= 1780 && g_h < 1788) || g_h == 1790 || g_h == 1778) ? (
     // a groove entry or the TEMPO value: a drag up / down changes it, a double-click removes the entry (resets the value)
     g_tbk = g_tbk1();
@@ -6827,8 +7267,8 @@ g_downL || g_downR ? (
 
 // ---- drag ----
 g_L && g_press ? (
-  g_press >= 100 && g_press < 200 ? (
-    g_k = g_press - 100; g_kp = G_KN[g_k * 16 + 3];
+  g_kof(g_press) >= 0 ? (
+    g_k = g_kof(g_press); g_kp = G_KN[g_k * 16 + 3];
     g_dist = (g_mx - g_drag_x0) - (g_my - g_drag_y0);
     g_stepped = G_KN[g_k * 16 + 7] > 0 && g_shkey;
     g_d = g_dist / ((g_shkey && !g_stepped) ? G_KN[g_k * 16 + 6] * 3.75 : G_KN[g_k * 16 + 6]);
@@ -6912,6 +7352,12 @@ g_upL && g_press ? (
   g_h = g_under(g_mx, g_my);
   g_press >= 801 && g_press <= 806 ? ( g_h == g_press ? g_set_view(g_press - 800); )
   : g_press == 810 ? ( g_h == 810 ? ( g_ov = 0; g_box_k = -1; ); )
+  : g_press == 1310 || g_press == 1311 ? ( g_h == g_press ? ( g_mp = g_press == 1310 ? 13 : 11; g_set(g_mp, g_get(g_mp) > 0.5 ? 0 : 1, 0); g_end(g_mp); ); )
+  : g_press == 1312 ? ( g_h == 1312 ? g_set_view(7); )
+  : g_press == 1313 || g_press == 1314 ? ( g_h == g_press ? ( g_set(152, g_press == 1314 ? 1 : 0, 0); g_end(152); ); )
+  : g_press == 1315 ? ( g_h == 1315 ? ( ga_voiced() ? 0 : g_notify("NO VOICED PART TO USE"); ); )
+  : g_press == 1316 ? ( g_h == 1316 ? ( ga_period() ? 0 : g_notify("NO PERIOD TO LOOP"); ); )
+  : g_press == 1317 ? ( g_h == 1317 ? g_plon = !g_plon; )
   : g_press == 1300 ? ( g_h == 1300 ? ( g_ov = 9; g_box_k = -1; g_mopen = 0; ); )
   : g_press == 1302 ? ( g_h == 1302 ? ( g_ov = 11; g_box_k = -1; g_mopen = 0; ); )
   : g_press == 1775 ? ( g_h == 1775 ? ( g_tbk = floor(ARPS[g_aslot() * 48 + A_TBL] + 0.5); g_tbk >= 1 ? ( TBP[g_tbk - 1] = (floor(TBP[g_tbk - 1] + 0.5) + 1) % 4; g_cv_dirty = 1;
@@ -6933,7 +7379,7 @@ g_upL && g_press ? (
   : g_press >= 950 && g_press < 1000 ? (
     g_h == g_press && g_mopen > 0 ? ( g_mp = G_MN[(g_mopen - 1) * 6 + 3]; g_set(g_mp, g_mval(g_mp, g_press - 950), 0); g_end(g_mp); g_mopen = 0; );
   )
-  : g_press >= 100 && g_press < 200 ? g_end(G_KN[(g_press - 100) * 16 + 3])
+  : g_kof(g_press) >= 0 ? g_end(G_KN[g_kof(g_press) * 16 + 3])
   : g_press >= 200 && g_press < 300 ? ( g_h == g_press ? ( g_sp = G_SW[(g_press - 200) * 12 + 2];
     // (GRAIN, on the second page: Engine Grain <-> Voice; the engine itself is chosen from the VOICE panel's tag)
     g_sp == 28 ? g_grain_toggle() : ( g_set(g_sp, g_get(g_sp) > 0.5 ? 0 : 1, 0); g_end(g_sp); ); ); )
@@ -6971,8 +7417,8 @@ g_upL && g_press ? (
   g_press = 0;
 );
 // the wheel turns the knob under the pointer
-g_wheel != 0 && g_hover >= 100 && g_hover < 200 && !g_press ? (
-  g_k = g_hover - 100; g_kp = G_KN[g_k * 16 + 3];
+g_wheel != 0 && g_kof(g_hover) >= 0 && !g_press ? (
+  g_k = g_kof(g_hover); g_kp = G_KN[g_k * 16 + 3];
   !g_off(G_KN[g_k * 16 + 5]) ? (
     g_v = g_from01(g_kp, g_to01(g_kp, g_get(g_kp)) + g_wheel / 120 * 0.15 * (240 / G_KN[g_k * 16 + 6]));
     g_kp == 5 ? g_v = min(g_v, g_startlimit());
@@ -7013,7 +7459,12 @@ gmem[15900] >= 1 ? ( g_q = ARPP + g_aslot() * 384; g_k = 0;   // (tests) a demo 
   gmem[15900] == 2 ? ( g_q[36] = 0; g_q[37] = 2; g_q[41] = 1; g_q[42] = 8; g_q[43] = 1; g_q[47] = 2; g_q[38] = g_q[44] = 0; g_q[39] = g_q[45] = 1; g_q[40] = g_q[46] = 0; ARPS[g_aslot() * 48 + A_PN] = 8; );
   gmem[15900] = 0; );   // (15900..: free; 38 .. 46 are the audio's)
 gmem[37] = g_ov + 100 * g_page; gmem[15901] = g_hover; gmem[15902] = g_mopen; gmem[15903] = g_press;   // (tests) the view on the screen and the page, read back
-gmem[30] >= 1 ? ( g_ov = gmem[30] == 7 ? 0 : gmem[30]; g_mopen = 0; gmem[30] = 0; ); gmem[31] >= 1 ? ( g_mopen = gmem[31]; gmem[31] = 0; );
+gmem[16602] >= 1 ? ( g_plon = gmem[16602] == 1; gmem[16602] = 0; );
+// (tests) where the 2026-12-07 controls are: the VOICE view's button, NORMALIZE TO, the pills under the waveform, FLATTEN's lamp; the pitch line on
+g_vbtn_geo(); smp_ok ? g_ib_geo(); g_lm_geo(94);
+gmem[16610] = g_vbx; gmem[16611] = g_vby; gmem[16612] = g_nzx; gmem[16613] = g_nzy; gmem[16614] = g_nzw0; gmem[16615] = g_nzw1;
+gmem[16616] = g_ibx0; gmem[16617] = g_ibx1; gmem[16618] = g_ibx2; gmem[16619] = g_iby; gmem[16620] = g_lmx; gmem[16621] = g_lmy; gmem[16622] = g_plon;   // (tests) the pitch line over the waveform: 1 on, 2 off
+gmem[30] >= 1 ? ( g_ov = gmem[30] == 99 ? 0 : gmem[30]; g_mopen = 0; gmem[30] = 0; ); gmem[31] >= 1 ? ( g_mopen = gmem[31]; gmem[31] = 0; );
 gmem[35] >= 1 ? ( g_pop = gmem[35] == 1; gmem[35] = 0; );   // (tests, the promo shoot) gmem[35] = 1 opens the options, 2 closes them
 
 // ---- Start pulled back by the loop start: say so once ----
@@ -7064,7 +7515,7 @@ g_ovon() ? (
 g_draw_display();
 g_draw_buttons();
 g_draw_page2();
-g_draw_v2();
+g_draw_v2(); g_draw_vnew();
 g_k = 0; loop(G_NSW, g_sshown(g_k) ? g_draw_switch(g_k); g_k += 1);
 g_k = 0; loop(G_NKN, g_kshown(g_k) ? g_draw_knob(g_k); g_k += 1);
 g_draw_etag();
@@ -7089,7 +7540,7 @@ g_sc = g_ssc; g_ox = g_sox; g_oy = g_soy; g_pass = 1; gfx_dest = 13;
 g_draw_display();
 g_draw_buttons();
 g_draw_page2();
-g_draw_v2();
+g_draw_v2(); g_draw_vnew();
 g_k = 0; loop(G_NSW, g_sshown(g_k) ? g_draw_switch(g_k); g_k += 1);
 g_k = 0; loop(G_NKN, g_kshown(g_k) ? g_draw_knob(g_k); g_k += 1);
 g_draw_etag();
@@ -7110,6 +7561,7 @@ g_tiph != g_tiph_seen ? ( g_tiph_seen = g_tiph; g_hover_t = g_now; );
 );
 
 gmem[68] = max(gmem[68], (time_precise() - g_now) * 1000);
+gmem[16623] = gmem[16623] * 0.95 + (time_precise() - g_now) * 1000 * 0.05;   // (tests) the frame's time, a running mean (ms)
 // ---- a file dropped on the window: the audio side loads it ----
 gfx_getdropfile(0, #g_drop) ? (
   strcpy(#drop_path, #g_drop); drop_req += 1;

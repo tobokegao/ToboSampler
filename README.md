@@ -69,6 +69,7 @@ If you only use audio files and drop them onto the window, you can skip steps 1 
 - Files are analyzed in the background. The sound may drop out briefly while a file loads (in tests, opening an MP4 took about 0.15 seconds).
 - The project saves the file's path. If the file cannot be read, the window shows "COULD NOT READ THE FILE" and keeps the sample that was loaded before.
 - AUTO ROOT sets ROOT KEY from the pitch of the sample.
+- NORMALIZE raises the level of the sample. Beside it, PEAK raises the level to just below clipping, and VOICE sets the loudness of the voiced parts to -16 LUFS (the peaks stay below -1 dB).
 
 ## Controls
 
@@ -76,6 +77,7 @@ If you only use audio files and drop them onto the window, you can skip steps 1 
 - Knobs: drag up or right to raise the value, down or left to lower it. Hold Shift while dragging for fine steps (octave steps on PITCH). The mouse wheel also works, and a double-click resets the value.
 - Right-click a knob to type a value, then press Enter (or click elsewhere). Units are optional (for example `40ms`, `0.1 s`, `-3`, `C4`).
 - Waveform: click to set START and play from there. Ctrl+click sets a loop of one period (one cycle of the waveform) at that point and turns LOOP on. The periods come from the pitch marks found when the sample loads (their count is shown under the waveform). A loop is at least 64 samples long, so a high-pitched sample gets a loop of two or more periods. Sounds without a clear pitch, such as noise or drums, have no reliable marks.
+- Under the waveform: AUTO RANGE puts START and the loop on the longest voiced part of the sample, AUTO LOOP narrows the loop to the period inside it whose seam is least heard, and PITCH shows the pitch of the sample as a line over the waveform.
 - Flags: click S to play without moving START. Drag S, L or R to move START, the loop start or the loop end. L and R snap to the nearest pitch mark. A note plays from START and then repeats the loop, so put S on L to hear only the loop.
 - Envelope graphs: drag their points. Hold Shift for fine steps, or double-click a point to reset it.
 - The keyboard button shows the on-screen keyboard. The options button holds ANIMATIONS, VIDEO TRACKS and NOTE TURN, and POLY, STEAL, SAME NOTE and ANTI-ALIAS.
@@ -84,7 +86,7 @@ If you only use audio files and drop them onto the window, you can skip steps 1 
 REAPER takes some keys even when the plug-in window has the focus: Space starts playback, Esc closes the plug-in window and Delete deletes the selected items.
 To send these keys to the plug-in instead (for example, while typing a value), click the + button at the top of the plug-in window and turn on "Send all keyboard input to plug-in".
 
-All 142 parameters can be automated.
+All 149 parameters can be automated.
 
 ## Engines
 
@@ -92,6 +94,11 @@ The menu above the engine panel chooses how the sample is played.
 
 - TAPE: as recorded. The pitch changes the speed.
 - VOICE: for voices. The pitch changes without changing the speed (PSOLA). FLATTEN and FORMANT shape the voice.
+  The button beside the engine menu opens the VOICE view on the upper screen, with all of the engine's controls and the pitch of the sample as a line:
+  - FLATTEN evens out the pitch, and FORMANT keeps the vowel colour when the pitch changes. Click the round lamp to the left of the name to turn each one on, and turn the knob to set how much. SHIFT moves the vowel colour up or down in semitones.
+  - SCAN sets how fast the voice moves through the sample (0 % holds one period). At SCAN 0 %, WANDER moves the held voice to other periods at random, so it does not repeat one period, and BLEND sets how long each move takes. FADE crossfades between the voice's frames.
+  - AIR sets the breath between the harmonics, and DENOISE reduces the noise added by FLATTEN and FORMANT.
+  - In the line, the dashed line is the pitch that FLATTEN evens out to, with its note name.
 - BEATS: for loops and beats. Slices follow the project tempo.
 - SPECTRAL: for chords and pads. TONE, STRETCH and ODD / EVEN shape the harmonics.
 - GRAIN: plays the sample as overlapping grains. Its controls (SCAN, density, length, window and others) are on the MOD page, and the grains appear on the waveform.
