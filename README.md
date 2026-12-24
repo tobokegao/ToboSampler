@@ -149,7 +149,7 @@ When it is on, the held keys play one at a time.
   - Playing: D (delay), K (stop), R (retrigger), E (level envelope), O (pan)
   - Sample position: X (where the notes start), F (shift where the sounding notes play)
   - Z: repeat the command before it with a random amount
-- PITCH (FAST, TICK, STEP or DRUM) sets how P, V and L move. ROWS chooses whether a row is an arpeggiator step or a number of ticks (with a groove and a tempo). TIE changes the pitch and level of the sounding note instead of starting a new one.
+- PITCH (FAST, TICK, STEP or DRUM) sets how P, V and L move. ROWS chooses whether a row is an arpeggiator step, a number of ticks (with a groove and a tempo), or a note (NOTE: as LSDj's instrument AUTOMATE, each new note plays the next row, and the table's place carries over to the next note). TIE changes the pitch and level of the sounding note instead of starting a new one.
 - With video, C also applies NOTE TURN to each note it plays (see [NOTE TURN](#note-turn)).
 
 ## Video

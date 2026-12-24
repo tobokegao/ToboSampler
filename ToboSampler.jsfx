@@ -2805,7 +2805,7 @@ function voice_start(vi, note, vel, glideFrom) local(v, N, sn, g, semis0) (
   v[F_VRAW] = clamp(vel, 0, 1);
   vel = (CVG + cv_cur * 128)[63] ? vel : cv_eval(0, clamp(vel, 0, 1));   // (the VELO graph; the diagonal leaves the C++ maths as it was)
   v[F_VEL] = f32(f32(1 - p_vel) + f32(p_vel * clamp(vel, 0, 1)));
-  v[F_GRN] = 0; v[F_GSP] = 0; v[F_GCNT] = 0; v[F_ARP] = 0; v[F_TVOL] = 1;
+  v[F_GRN] = 0; v[F_GSP] = 0; v[F_GCNT] = 0; v[F_ARP] = 0; v[F_TVOL] = tbx_vset ? tbx_vol : 1;   // (an ARP note's TABLE level, before voice_begin: 2026-12-19)
   v[F_GATED] = 1; v[F_ACT] = 1; v[F_PEDAL] = 0; v[F_PREVIEW] = 0;
   N = src_n;
   sn = min(tbx_start >= 0 ? tbx_start : clamp(p_start, 0, 1), maxStartNorm(N, p_loopOn, p_ls, p_le));   // (the TABLE's X: another start)
@@ -4339,6 +4339,17 @@ function tbl_restart() (
   tb_t = tb_src; tb_r = 0; memset(TBH, 0, 16); memset(TBRW, 0, 16); tbl_fxreset(); tb_gi = 0; tb_ct = 0; tb_ltsp = 0; tb_lv = 1; tb_lvs = 1;
   tbl_step(); tb_t0 = tb_cur >= 0 ? floor(tb_cur[1] + 0.5) : 0;
 );
+// ---- TABLE ROWS = NOTE (2026-12-19, the user's wish; LSDj's instrument AUTOMATE, bit 0x08 of its 5th byte): the table moves
+// a row a note, not a tick, and goes on from there with the next note (a pan table O01 O03 O02 O03 H00 pans the notes
+// L, LR, R, LR in turn, each note's pan held to its end). The tick clock still times P V L R K C E within the note. Each
+// note starts its bends, vibrato and chord again (not measured in LSDj). The place starts again at row 0 when the
+// play starts, with another table or slot, and after A STOP. H's hop counts start again with each note (not kept).
+function tbl_auto() (
+  tb_aut < 0 || tb_aus != tb_src ? ( tb_aus = tb_src; tb_aut = tb_src; tb_aur = 0; );
+  tb_t = tb_aut; tb_r = tb_aur; memset(TBH, 0, 16); tbl_fxreset(); tb_gi = 0; tb_ct = 0; tb_ltsp = 0; tb_lv = 1; tb_lvs = 1;
+  tbl_step(); tb_t0 = tb_cur >= 0 ? floor(tb_cur[1] + 0.5) : 0;
+  tb_t >= 0 ? ( tb_aut = tb_t; tb_aur = tb_r; ) : tb_aut = -1;
+);
 // TIE: the one ARP note still held takes the new note's pitch and level; its sample, envelopes and LFOs go on (as
 // LSDj's table rows, which do not start the note again). Only when one ARP note is held; R, chords, a step's second
 // note and the delayed notes (D, strum) start new notes.
@@ -4368,7 +4379,7 @@ function tbl_fjump(f) local(i, v, n, p, d) (
 );
 function arp_note_on(note, vel, len) local(i, v, vol, xs, xl, pn, dly, k, c, x, tick, tie, kz, fx) (
   vol = arp_dlvol; xs = arp_dlx; xl = arp_dlxl; pn = arp_dlpan; dly = arp_dly; kz = 0; fx = 0;
-  tb_ck && arp_tbx && tb_src >= 0 && tb_rs_t != arp_cnt ? ( tb_rs_t = arp_cnt; tbl_restart(); );   // (TICKS: a new note starts the table)
+  tb_ck && arp_tbx && tb_src >= 0 && tb_rs_t != arp_cnt ? ( tb_rs_t = arp_cnt; tb_au ? tbl_auto() : tbl_restart(); );   // (TICKS: a new note starts the table; NOTE: the next row)
   // TABLE (LSDj 9.2.6): TSP, VOL (the level, as LSDj's amplitude; VOL 0 plays nothing) and the row's commands:
   // D delay, K stop after (ticks: 1/6 of a step, LSDj's 6 ticks a step; K00 plays nothing), O pan (0 left, 128 centre,
   // 255 right), X the sample's start (0..255 of its length; not in LSDj)
@@ -4397,9 +4408,11 @@ function arp_note_on(note, vel, len) local(i, v, vol, xs, xl, pn, dly, k, c, x, 
                         i[3] = max(1, floor(len)); i[4] = vol; i[5] = xs; i[6] = pn; i[7] = xl; arp_dl_n += 1; );   // (the strummed note keeps its length)
     ) : tie && arp_tie(note, vol, len) ? ( fx ? tbl_fjump(fx); ) : (   // (tied: the held note jumps)
     gmem[15904] >= 1 && gmem[15905] < 200 ? ( gmem[15910 + gmem[15905] * 2] = arp_cnt; gmem[15911 + gmem[15905] * 2] = note; gmem[15905] += 1; );   // (tests) the notes played
-    tbx_start = xs; tbx_len = xl; tbx_pan = pn;
+    tbx_start = xs; tbx_len = xl; tbx_pan = pn; tbx_vol = vol; tbx_vset = 1;
     note_on(note, clamp(vel, 0.0001, 1)); arp_tie_t = arp_cnt;
-    tbx_start = -1; tbx_len = 0; tbx_pan = -9;
+    tbx_start = -1; tbx_len = 0; tbx_pan = -9; tbx_vset = 0;
+    // (2026-12-19: the level used to go in after note_on's voice_begin, so the note played at full level until the
+    //  next block: a render's sound changed with the block length (R f2 at 64 vs 1024 samples, -28 dBFS apart))
     last_voice >= 0 ? ( grp_mark(last_voice, F_ARP); vol != 1 ? grp_set(last_voice, F_TVOL, vol); );
     arp_on_n < 64 ? ( ARPON[arp_on_n * 2] = note; ARPON[arp_on_n * 2 + 1] = arp_cnt + max(1, floor(len)); arp_on_n += 1; );
     arp_cur = note;
@@ -4601,7 +4614,7 @@ function arp_tick() local(b, steplen, bpos, bprev, st, i, j, alive, v, x) (
   bpos = arp_play ? arp_b0 + s_i * arp_bps : arp_free; arp_free += arp_bps;
   bprev = arp_bprev; arp_bprev = bpos;   // (the last sample's position: beat_position may jump a little between blocks)
   // a slot launched from the trigger octave waits for LAUNCH QUANT
-  arp_req >= 0 && (ARPG[AG_LQ] < 0.5 || floor(bpos / arp_divbeats(ARPG[AG_LQ] - 1)) != floor(bprev / arp_divbeats(ARPG[AG_LQ] - 1))) ? (
+  arp_req >= 0 && (ARPG[AG_LQ] < 0.5 || floor(bpos / arp_divbeats(ARPG[AG_LQ] - 1) + 0.000001) != floor(bprev / arp_divbeats(ARPG[AG_LQ] - 1) + 0.000001)) ? (
     arp_slot = arp_req; arp_req = -1; slider28 = arp_slot + 1; arp_slot_moved = 1;
     (ARPS + arp_slot * 48)[A_RTL] ? ( arp_reset(); arp_run = 0; );
   );
@@ -4617,10 +4630,10 @@ function arp_tick() local(b, steplen, bpos, bprev, st, i, j, alive, v, x) (
     floor(b[A_TBL] + 0.5) - 1 != tb_src ? tbl_reset();   // (another slot or TABLE)
     // RETRIGGER: NOTE (any new key), FIRST (the first key), RATE (every so often)
     arp_retrig_note && b[A_RTN] ? ( arp_reset(); arp_run = 0; );
-    b[A_RTR] && floor(bpos / arp_divbeats(b[A_RTRDIV])) != floor(bprev / arp_divbeats(b[A_RTRDIV])) ? ( arp_reset(); arp_run = 0; b[A_VRT] ? arp_vel_restart(); );
-    tb_ck = tb_src >= 0 && TBC[tb_src] >= 0.5; tb_lvs += (tb_lv - tb_lvs) * min(1, 2000 / srate); tb_evs += (tb_ev - tb_evs) * min(1, 2000 / srate);
+    b[A_RTR] && floor(bpos / arp_divbeats(b[A_RTRDIV]) + 0.000001) != floor(bprev / arp_divbeats(b[A_RTRDIV]) + 0.000001) ? ( arp_reset(); arp_run = 0; b[A_VRT] ? arp_vel_restart(); );   // (+0.000001 as the steps: on a bar line the beat position can be a hair under it depending on where the block starts, which moved the restart a sample with the block length, 2026-12-19)
+    tb_ck = tb_src >= 0 && TBC[tb_src] >= 0.5; tb_au = tb_src >= 0 && TBC[tb_src] >= 1.5; tb_lvs += (tb_lv - tb_lvs) * min(1, 2000 / srate); tb_evs += (tb_ev - tb_evs) * min(1, 2000 / srate);   // (TBC: 1 TICKS, 2 NOTE)
     tb_src >= 0 && !tb_ck ? ( st = floor(bpos / arp_stepbeats + 0.000001); !arp_run ? ( arp_tlast = floor(bpos / arp_stepbeats + arp_tol); tbl_step(); ) : arp_due(st, arp_tlast, bpos) ? ( arp_tlast = st; tbl_step(); ); );
-    tb_ck && tb_t >= 0 && tb_rs_t >= 0 ? ( tb_ct += 1; x = tbl_grv(tb_src, tb_gi) * tbl_tickn(); tb_ct >= x ? ( tb_ct -= x; tb_gi += 1; tbl_step(); tb_tkc = x / tbl_grv(tb_src, tb_gi - 1) - 1; tbl_live(); ); );   // (TICKS: the next row; its first tick now, in tbl_fx)
+    tb_ck && !tb_au && tb_t >= 0 && tb_rs_t >= 0 ? ( tb_ct += 1; x = tbl_grv(tb_src, tb_gi) * tbl_tickn(); tb_ct >= x ? ( tb_ct -= x; tb_gi += 1; tbl_step(); tb_tkc = x / tbl_grv(tb_src, tb_gi - 1) - 1; tbl_live(); ); );   // (TICKS: the next row; its first tick now, in tbl_fx)
     tb_src >= 0 && tb_t >= 0 ? tbl_fx();
     b[A_SHAPE] == 18 ? (
       !arp_run ? ( arp_run = 1; arp_ppos = 0; arp_pcyc = 0; arp_pend = 0; arp_poff = 0; arp_pback = b[A_PMODE] == 1;
@@ -6205,7 +6218,8 @@ G_TBBX = 22; G_TBBY = 90; G_TBBW = 32; G_TBBH = 18; G_TBBG = 2; G_TBHY = 182;   
 G_TBRY = 226; G_TBGX = 96; G_TBGW = 13;
 function g_tbk1() ( floor(ARPS[g_aslot() * 48 + A_TBL] + 0.5); );   // (the slot's table + 1; 0 = OFF)
 function g_tbgn() local(k) ( k = g_tbk1(); k >= 1 ? clamp(floor(TBG[(k - 1) * 17] + 0.5), 0, 8) : 0; );   // (the groove's length, up to 8 here)
-function g_tbck() local(k) ( k = g_tbk1(); k >= 1 ? TBC[k - 1] >= 0.5 : 0; );   // (ROWS = TICKS)
+function g_tbck() local(k) ( k = g_tbk1(); k >= 1 ? TBC[k - 1] >= 0.5 : 0; );   // (ROWS = TICKS or NOTE: the tick clock runs)
+function g_tbau() local(k) ( k = g_tbk1(); k >= 1 ? TBC[k - 1] >= 1.5 : 0; );   // (ROWS = NOTE)
 function g_tb16() ( (ARPG[AG_TMUL] > 0 ? ARPG[AG_TMUL] : 1) * 6; );   // (SYNC: ticks a 1/16 at the project's tempo = LSDj's groove; x1 = 6, LSDj's default)
 function g_num(buf, v) ( abs(v - floor(v + 0.5)) < 0.005 ? sprintf(buf, "%d", floor(v + 0.5)) : abs(v * 2 - floor(v * 2 + 0.5)) < 0.01 ? sprintf(buf, "%.1f", v) : sprintf(buf, "%.2f", v); );
 // ticks a 1/16 with a fraction LSDj's steps can make: 0, 1/4, 1/3, 1/2, 2/3, 3/4 (2 to 4 step values in turn); g_tbix: a value's place in that row (6 a tick)
@@ -6339,7 +6353,7 @@ function g_draw_tblview() local(on, b, r, c, e, x, y, x0, hot, play, v, l, k, hr
     hot = g_press == 1789 || (!g_press && g_hover == 1789); g_col(w ? (hot ? 0x3f7aa8 : C_TBUSED) : C_TBPL); g_fillrr(SX(204), SY(G_TBRY), SL(36), SL(G_TBBH), SL(5));
     hot = g_press == 1790 || (!g_press && g_hover == 1790); g_col(w ? (hot ? 0x3f7aa8 : C_TBUSED) : C_TBPL); g_fillrr(SX(244), SY(G_TBRY), SL(48), SL(G_TBBH), SL(5));
   );
-  g_font(11, 1); g_col(w ? C_INK : k == 0 ? C_TBDIM : C_DKVAL); g_text(w ? "ROWS TICK" : "ROWS ARP", G_TBBX, G_TBRY, 70, G_TBBH, 1);
+  g_font(11, 1); g_col(w ? C_INK : k == 0 ? C_TBDIM : C_DKVAL); g_text(g_tbau() ? "ROWS NOTE" : w ? "ROWS TICK" : "ROWS ARP", G_TBBX, G_TBRY, 70, G_TBBH, 1);
   g_font(10, 1); g_col(w ? C_PLATE : C_TBDIM);
   c = 0; loop(l, sprintf(#g_pt, "%d", floor(TBG[(k - 1) * 17 + 1 + c] + 0.5)); g_text(#g_pt, G_TBGX + c * G_TBGW, G_TBRY, G_TBGW, G_TBBH, 1); c += 1);
   l < 8 && k ? g_text(l ? "+" : "+ GROOVE", G_TBGX + l * G_TBGW, G_TBRY, l ? G_TBGW : 8 * G_TBGW, G_TBBH, l ? 1 : 0);
@@ -6359,7 +6373,7 @@ that plays on (as LSDj's table rows)" : "TIE OFF: every step plays a new note");
     g_pass == 0 ? ( g_col(C_TBPL); g_fillrra(SX(18), SY(G_TBHY), SL(272), SL(36), SL(6), G_TBPA); ); g_col(C_DKVAL); g_font(11, 0); g_text(#g_tw, 28, G_TBHY, 258, 36, 0); hr = -1; );
   g_hover == 1777 || g_hover == 1778 || (g_hover >= 1780 && g_hover <= 1790) ? (
     g_hover == 1778 ? sprintf(#g_tw, "C RATE (this table): a chord note every %d tick%s\n(LSDj's CMD/RATE + 1). Drag; double-click: 1", tbl_crt(), tbl_crt() > 1 ? "s" : "")
-    : g_hover == 1777 ? strcpy(#g_tw, g_tbck() ? "ROWS TICK: rows move on the tick clock (LSDj);\nthe groove's ticks a row, H rows take no time" : "ROWS ARP: a row an ARP step (click: rows on ticks,\nas LSDj's tables)")
+    : g_hover == 1777 ? strcpy(#g_tw, g_tbau() ? "ROWS NOTE: a row a note, on from the last note's\n(LSDj's AUTOMATE). Click: rows an ARP step" : g_tbck() ? "ROWS TICK: rows move on the tick clock (LSDj);\nthe groove's ticks a row. Click: a row a note" : "ROWS ARP: a row an ARP step (click: rows on ticks,\nas LSDj's tables)")
     : g_hover == 1788 ? strcpy(#g_tw, "Click: add a groove entry (ticks a row; up to 8).\nNo entries: a row a tick (LSDj's default)")
     : g_hover == 1789 ? strcpy(#g_tw, ARPG[AG_TSRC] >= 0.5 ? "TEMPO BPM: ticks from the BPM on the right\n(0.4 x BPM ticks a second). Click: SYNC" : "TEMPO SYNC: the project's 1/16 = the ticks on the\nright (LSDj's BPM = BPM x ticks / 6). Click: BPM")
     : g_hover == 1790 ? strcpy(#g_tw, ARPG[AG_TSRC] >= 0.5 ? "The tick clock's BPM (all tables): drag up / down,\ndouble-click: 150" : "Ticks a 1/16 (all tables): drag; Shift: 1/4, 1/3 tick\n(3.33 = steps 3 3 4). Double-click: 6 (LSDj's)")
@@ -6901,7 +6915,7 @@ smp_ok && slider8 > 0.5 ? (
 // MIDI of this block, in order
 // the arpeggiator's clock in beats: from the project's beat position while the transport runs, else counted from its
 // first key; a stop lets its notes go; ARP SLOT follows the slider (a launch from the trigger octave moves the slider)
-arp_play_was = arp_play; arp_play = (play_state & 1) == 1;
+arp_play_was = arp_play; arp_play = (play_state & 1) == 1; arp_play && !arp_play_was ? tb_aut = -1;   // (ROWS NOTE: row 0 again)
 vt_play = (play_state & 1) || (play_state & 4) ? 1 : 0; vt_play && !vt_play_was ? ( memset(VTO, 0, 16); vpan_ctr = 0; ); vt_play_was = vt_play;   // (NOTE TURN starts from 0)
 arp_bps = tempo / 60 / srate; arp_b0 = beat_position;
 arp_play_was && !arp_play ? ( arp_release(); arp_run = 0; arp_free = 0; );
@@ -6918,7 +6932,7 @@ gmem[48] != sum_seen ? ( sum_seen = gmem[48]; sum_v = 0; i = 0; loop(128, sum_v 
 // (tests) gmem[58] counts arpeggiator uploads: gmem[9600..] = slots, globals and patterns (as ARPS..ARPP)
 gmem[58] != arp_up_seen ? ( arp_up_seen = gmem[58]; i = 0; loop(12 * 48 + 16 + 12 * 64 * 6, ARPS[i] = gmem[9600 + i]; i += 1);
   i = 0; loop(3072, TBL[i] = gmem[17000 + i]; i += 1); i = 0; loop(32, TBP[i] = gmem[17000 + 3072 + i]; i += 1);
-  i = 0; loop(32 + 544 + 32, TBC[i] = gmem[17000 + 3104 + i]; i += 1); arp_reset(); arp_run = 0; );   // (TBC, TBG, TBCR follow: gmem[20104..], TBCR at 20680)   // (and gmem[17000..] = the TABLEs)
+  i = 0; loop(32 + 544 + 32, TBC[i] = gmem[17000 + 3104 + i]; i += 1); arp_reset(); arp_run = 0; tb_aut = -1; );   // (TBC, TBG, TBCR follow: gmem[20104..], TBCR at 20680)   // (and gmem[17000..] = the TABLEs)
 // (tests) gmem[57] counts graph uploads: gmem[9400..9527] = the VELO and NOTE graphs (2 x 64), copied into the copy
 // the audio is not reading, then flipped (as the panel will)
 // (tests) gmem[59] counts LFO shape uploads: gmem[15000..15127] = the two LFO graphs (2 x 64)
@@ -7299,7 +7313,7 @@ g_L && g_press ? (
   ) : g_press >= 720 && g_press < 800 ? (
     // a point follows the pointer (the ends stay at 0 and 1, the others between their neighbours); a handle bends its
     // segment as a knob does (240 px for the whole range of 2, Shift 900; dragging up raises the curve)
-    g_cvbox(g_cvg); g_cvq = g_cv_begin(g_cvg); g_cvn = g_cvq[0];
+    g_cvbox(g_press >= 760); g_cvq = g_cv_begin(g_cvg); g_cvn = g_cvq[0];   // (g_press says which graph: g_cvbox sets g_cvg, and the hit test calls it for both graphs every frame, so a VELOCITY drag moved the NOTE graph, 2026-12-06 to 12-24)
     g_press - 720 - g_cvg * 40 < 16 ? (
       g_xn = clamp((g_mx - g_cix) / g_ciw, 0, 1); g_yn = clamp((g_cbot - g_my) / (g_cbot - g_ctop), 0, 1);
       g_cvi == 0 ? g_xn = 0 : g_cvi == g_cvn - 1 ? g_xn = 1 : g_xn = clamp(g_xn, g_cvq[1 + (g_cvi - 1) * 3] + 0.002, g_cvq[1 + (g_cvi + 1) * 3] - 0.002);
@@ -7362,8 +7376,8 @@ g_upL && g_press ? (
   : g_press == 1302 ? ( g_h == 1302 ? ( g_ov = 11; g_box_k = -1; g_mopen = 0; ); )
   : g_press == 1775 ? ( g_h == 1775 ? ( g_tbk = floor(ARPS[g_aslot() * 48 + A_TBL] + 0.5); g_tbk >= 1 ? ( TBP[g_tbk - 1] = (floor(TBP[g_tbk - 1] + 0.5) + 1) % 4; g_cv_dirty = 1;
       g_tbv = TBP[g_tbk - 1]; g_notify(g_tbv == 1 ? "PITCH = TICK" : g_tbv == 2 ? "PITCH = STEP" : g_tbv == 3 ? "PITCH = DRUM" : "PITCH = FAST"); ) : g_notify("PICK A TABLE FIRST"); ); )
-  : g_press == 1777 ? ( g_h == 1777 ? ( g_tbk = g_tbk1(); g_tbk >= 1 ? ( TBC[g_tbk - 1] = TBC[g_tbk - 1] >= 0.5 ? 0 : 1; g_cv_dirty = 1;
-      g_notify(TBC[g_tbk - 1] ? "ROWS = TICKS" : "ROWS = ARP STEPS"); ) : g_notify("PICK A TABLE FIRST"); ); )
+  : g_press == 1777 ? ( g_h == 1777 ? ( g_tbk = g_tbk1(); g_tbk >= 1 ? ( TBC[g_tbk - 1] = (floor(TBC[g_tbk - 1] + 0.5) + 1) % 3; g_cv_dirty = 1;
+      g_notify(TBC[g_tbk - 1] >= 1.5 ? "ROWS = A ROW A NOTE" : TBC[g_tbk - 1] >= 0.5 ? "ROWS = TICKS" : "ROWS = ARP STEPS"); ) : g_notify("PICK A TABLE FIRST"); ); )
   : g_press == 1788 ? ( g_h == 1788 ? ( g_tbk = g_tbk1(); g_tbk >= 1 ? ( g_tbv = TBG + (g_tbk - 1) * 17; g_tbc = floor(g_tbv[0] + 0.5);
       g_tbc < 8 ? ( g_tbv[1 + g_tbc] = g_tbc ? g_tbv[g_tbc] : 1; g_tbv[0] = g_tbc + 1; g_cv_dirty = 1; ) : g_notify("UP TO 8 GROOVE ENTRIES"); ) : g_notify("PICK A TABLE FIRST"); ); )
   : g_press == 1789 ? ( g_h == 1789 ? ( ARPG[AG_TSRC] = ARPG[AG_TSRC] >= 0.5 ? 0 : 1; g_cv_dirty = 1; g_notify(ARPG[AG_TSRC] ? "TEMPO = FIXED BPM" : "TEMPO = SYNC"); ); )
