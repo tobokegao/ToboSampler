@@ -216,6 +216,7 @@ ReaPackは、プラグインを`Effects/ToboSampler/Instruments/`に、3つの�
 - OtoSampler（tempma1n、AGPL-3.0）
 - フィルターのモデルは、SaikeさんのFM Filter 2とprotosynthから移したものです（[JoepVanlier/JSFX](https://github.com/JoepVanlier/JSFX)）。ライセンスは[LICENSE_Saike_filters.txt](LICENSE_Saike_filters.txt)にあります。
 - ロゴの文字は、Gray GraphicsのQuickExpressの輪郭です（フォントのファイルは含みません）。
+- 制作では、Claude（Anthropic）の手を借りました。
 
 ## 参考にしたもの
 

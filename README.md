@@ -216,6 +216,7 @@ It then places video items that match the log on a track named "TOBO video (rend
 - OtoSampler: tempma1n (AGPL-3.0)
 - Filter models: ported from Saike's FM Filter 2 and protosynth ([JoepVanlier/JSFX](https://github.com/JoepVanlier/JSFX)), under the license in [LICENSE_Saike_filters.txt](LICENSE_Saike_filters.txt)
 - Logo lettering: outlines of QuickExpress by Gray Graphics (the font file is not included)
+- Made with help from Claude (Anthropic)
 
 ## Acknowledgements
 
