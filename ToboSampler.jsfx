@@ -5388,8 +5388,62 @@ function g_wave_texts() local(i, mk, cxx, by) (
     i = 0; loop(3, mk = G_FL[i * 3]; cxx = G_WX + G_FL[i * 3 + 2]; g_text(mk == 1 ? "S" : mk == 2 ? "L" : "R", cxx - 9, by - 19, 18, 15, 1); i += 1);
   );
 );
-function g_draw_playheads() local(i, v, x, by, cy, n, gi, gs, mk, hot, cxx, ga, gb, gy, gw, gj) (
+// the sounding grains (Grain engine): each lights a row of the screen's own dots under the middle line, dim along what it
+// reads (12 dots each way at most: long grains filled the whole band), bright and larger where it reads now, by how far its window is open (2026-12-28, the
+// user; before, thin lines and dots 7 apart lay over the grid of 6)
+G_GLIT = GUI0 + 10040;   // one row's dots: 184 (at the end of GUI0; G_MN, the menus, starts at 9332): 0 off, 0.5 a grain's span, 1 + the window's level
+function g_wcol(p) ( floor(clamp(p / src_n, 0, 1) * 183 + 0.5); );
+function g_mixc(a, b, w) local(ar, ag, ab) (
+  ar = (a >> 16) & 255; ag = (a >> 8) & 255; ab = a & 255;
+  (floor(ar + (((b >> 16) & 255) - ar) * w + 0.5) << 16) | (floor(ag + (((b >> 8) & 255) - ag) * w + 0.5) << 8) | floor(ab + ((b & 255) - ab) * w + 0.5);
+);
+// the waveform's dots go down to 42 % while a Grain voice sounds, so that the grains are the brightest dots (2026-12-28: orange and
+// the blue are equally light, contrast 1.03; on the dimmed blue it is 2.8); the lines of S, L and R stay as they were
+g_wdim = 0;
+function g_dim_wave() local(i, v, on, f, mk) (
+  on = 0; i = 0; loop(NV, v = vbase(i); v[F_ACT] && v[F_GRN] ? on = 1; i += 1);
+  g_wdim = g_anim_off ? on : on ? min(1, g_wdim + 0.25) : max(0, g_wdim - 0.12);
+  g_wdim > 0 ? (
+    g_colA(C_SCR, 0.58 * g_wdim); gfx_rect(SX(G_WX + 11), SY(G_WY + 40), SL(183 * 6 + 8), SL(30 * 6 + 8), 1); gfx_a = 1;
+    g_flags();
+    i = 0; loop(3, mk = G_FL[i * 3]; f = G_WX + G_FL[i * 3 + 1];
+      g_col(mk == 1 ? C_SFLAG : slider8 > 0.5 ? C_YEL : 0xb4c1cc); gfx_rect(SX(f - 1), SY(G_WY + 40), max(1, SL(2)), SL(30 * 6 + 8), 1); i += 1);
+  );
+);
+function g_draw_grains() local(r, i, v, gj, o, gs, a, b, c, any, w, x, y) (
+  any = 0; i = 0; loop(NV, v = vbase(i); v[F_ACT] && v[F_GRN] && v[F_GNA] > 0 ? any = 1; i += 1);
+  any ? (
+    r = 0; loop(8,
+      memset(G_GLIT, 0, 184); any = 0;
+      i = 0; loop(NV, v = vbase(i);
+        v[F_ACT] && v[F_GRN] ? (
+          // (the voice's list of sounding grains, GLS: a slot keeps G_ACT after its grain has ended)
+          gj = 0; loop(v[F_GNA], o = GLS[i * 48 + gj];
+            o % 8 == r && !gv_done(i * 48 + o) ? (
+              any = 1; gs = VG0 + (i * VGN + o) * VGS;
+              a = g_wcol(gs[G_C1]); b = g_wcol(gs[G_C1] + gs[G_LEN] * gs[G_G]);
+              x = g_wcol(gs[G_RPOS]);
+              c = max(min(a, b), x - 12); loop(max(0, min(max(a, b), x + 12) - c + 1), G_GLIT[c] = max(G_GLIT[c], 0.5); c += 1);
+              G_GLIT[x] = max(G_GLIT[x], 1 + gv_w(gs));
+            );
+            gj += 1);
+        );
+        i += 1);
+      y = SY(G_WY + 44 + (18 + r) * 6);
+      any ? ( c = 0; loop(184,
+        G_GLIT[c] > 0 ? (
+          w = max(0, G_GLIT[c] - 1); x = SX(G_WX + 15 + c * 6);
+          // (the dot being read: always lighter and larger than its span, so that a quiet grain shows it too)
+          g_col(G_GLIT[c] >= 1 ? g_mixc(C_ORANGE, 0xfff0cc, 0.4 + 0.6 * w) : C_ORANGE);
+          gfx_circle(x, y, SL(G_GLIT[c] >= 1 ? 2.3 + 1 * w : 1.9) - 0.5, 1, 1);
+        );
+        c += 1); );
+      r += 1);
+  );
+);
+function g_draw_playheads() local(i, v, x, by, cy, mk, hot, cxx) (
   smp_ok && src_n > 0 ? (
+    g_dim_wave();
     hot = g_press >= 401 && g_press <= 403 ? g_press - 400 : !g_press && g_hover >= 401 && g_hover <= 403 ? g_hover - 400 : 0;
     hot ? ( g_flags(); by = G_WY + 28;
       i = 0; loop(3, mk = G_FL[i * 3]; cxx = G_WX + G_FL[i * 3 + 2];
@@ -5405,23 +5459,9 @@ function g_draw_playheads() local(i, v, x, by, cy, n, gi, gs, mk, hot, cxx, ga, 
         g_col(C_ORANGE); gfx_rect(SX(x - 1), SY(by + 3), SL(2), SL(G_WY + 44 + 30 * 6 - by), 1);
         gfx_circle(SX(x), SY(cy), SL(4.5), 1, 1);
         g_col(C_SCR); g_ring(SX(x), SY(cy), SL(4.5), SL(1.5));
-        // the grains (Grain engine, 2026-12-04): each a lane under the middle line, a thin span from where it starts
-        // reading to where it ends, and a dot where it reads now, as large as its window is open (the window's level)
-        v[F_GRN] ? (
-          // (the voice's list of sounding grains, GLS: a slot keeps G_ACT after its grain has ended)
-          gj = 0; loop(v[F_GNA], gi = GLS[i * 48 + gj]; gs = VG0 + (i * VGN + gi) * VGS;
-            !gv_done(i * 48 + gi) ? (
-              ga = G_WX + g_wxof(clamp(gs[G_C1] / src_n, 0, 1)); gb = G_WX + g_wxof(clamp((gs[G_C1] + gs[G_LEN] * gs[G_G]) / src_n, 0, 1));
-              gy = cy + 14 + (gi % 8) * 7; gw = gv_w(gs);
-              x = G_WX + g_wxof(clamp(gs[G_RPOS] / src_n, 0, 1));
-              g_colA(C_ORANGE, 0.55); gfx_rect(SX(min(ga, gb)), SY(gy - 0.75), max(1, SL(abs(gb - ga))), max(1, SL(1.5)), 1);
-              g_col(C_ORANGE); gfx_circle(SX(x), SY(gy), SL(1.2 + 2.3 * gw), 1, 1);
-            );
-            gj += 1);
-          gfx_a = 1;
-        );
       );
       i += 1);
+    g_draw_grains();
   );
 );
 
