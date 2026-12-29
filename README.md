@@ -37,6 +37,7 @@ This requires [ReaPack](https://reapack.com/) in REAPER.
 1. In REAPER, choose Extensions > ReaPack > Import repositories..., paste this URL and click OK:
    `https://github.com/tobokegao/ToboSampler/raw/main/index.xml`
 2. Choose Extensions > ReaPack > Browse packages..., type `TOBO SAMPLER` in the Filter box, right-click the package, choose Install, and click Apply.
+3. Restart REAPER. Until then, the FX browser may not list the plug-in.
 
 ReaPack puts the plug-in in `Effects/ToboSampler/Instruments/` and the three scripts in `Scripts/ToboSampler/Instruments/`, and adds the scripts to the Action List.
 

@@ -37,6 +37,7 @@ REAPERに[ReaPack](https://reapack.com/)を入れておく必要があります�
 1. REAPERで「Extensions」>「ReaPack」>「Import repositories...」を選び、次のURLを貼り付けて「OK」を押します。
    `https://github.com/tobokegao/ToboSampler/raw/main/index.xml`
 2. 「Extensions」>「ReaPack」>「Browse packages...」を選びます。「Filter」の欄に`TOBO SAMPLER`と入力し、出てきたパッケージを右クリックして「Install」を選び、「Apply」を押します。
+3. REAPERを再起動します。再起動するまで、FXの一覧にプラグインが出ないことがあります。
 
 ReaPackは、プラグインを`Effects/ToboSampler/Instruments/`に、3つのスクリプトを`Scripts/ToboSampler/Instruments/`に置き、スクリプトをアクションリストに加えます。
 
